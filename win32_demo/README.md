@@ -21,6 +21,10 @@ What it shows:
 - every core drawing: the threads share the vertex work of the frame, then each draws a band of rows, with the
   same pixels as one thread (3.3 times faster at 320x180, 5.4 times at 1920x1080 on 8 cores / 16 threads)
 
+With vsync on (the default) the demo draws one frame per display refresh and sleeps the rest of the time:
+`DwmFlush` waits for the desktop compositor, which runs in step with the display; where it does not run, a
+timer keeps to the refresh rate. Switch it off to see how fast the renderer goes.
+
 The RGB565 colour buffer goes straight to the window through GDI (`StretchDIBits` with `BI_BITFIELDS`), with no
 conversion pass.
 
@@ -44,7 +48,7 @@ can also live anywhere else.
 | Right mouse + move | Look around (stops the camera tour) |
 | W A S D, Q E, wheel | Fly (hold Shift to go faster) |
 | 1 to 6 | Resolution: 320x180, 480x270, 640x360, 960x540, 1280x720, 1920x1080 |
-| N / M / F / J / H / P / L / T | Normal maps / mipmaps / fog / threads / shadows / particles / lantern / camera tour |
+| N / M / F / J / V / H / P / L / T | Normal maps / mipmaps / fog / threads / vsync / shadows / particles / lantern / camera tour |
 | Arrow keys, Enter | Move between and change the UI widgets |
 | F12 | Save a BMP screenshot next to the exe |
 | Esc | Quit |

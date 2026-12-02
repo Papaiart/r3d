@@ -18,11 +18,13 @@
  * The RGB565 colour buffer goes to the window as it is: GDI takes 565 directly with BI_BITFIELDS.
  *
  * Controls: F1 panel on/off, right mouse + WASD/QE to fly (Shift = faster), 1-6 resolution, N normal maps,
- * M mipmaps, F fog, J threads, H shadows, P particles, L lantern, T camera tour, F12 screenshot, Esc quit.
+ * M mipmaps, F fog, J threads, V vsync, H shadows, P particles, L lantern, T camera tour, F12 screenshot,
+ * Esc quit.
  */
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
 #include <windows.h>
+#include <dwmapi.h>
 
 #include "r3d.h"
 #include "r3d_model.h"
@@ -342,9 +344,9 @@ static const int resolutions[][2] = { { 320, 180 }, { 480, 270 }, { 640, 360 }, 
 static struct {
     int resolution;
     int show_panel, tour, normal_maps, shadows, particles, translucency, animate, lantern, moonlight, mipmaps, fog;
-    int threads;
+    int threads, vsync;
     float ambient, shadow_darkness, fov_degrees, time_scale, fog_distance;
-} settings = { 2, 1, 1, 1, 1, 1, 1, 1, 0, 1, 1, 1, 1, 0.13f, 0.5f, 65.0f, 1.0f, 26.0f };
+} settings = { 2, 1, 1, 1, 1, 1, 1, 1, 0, 1, 1, 1, 1, 1, 0.13f, 0.5f, 65.0f, 1.0f, 26.0f };
 
 static struct { r3_vec3 eye; float yaw, pitch; } camera;
 
@@ -783,6 +785,7 @@ static LRESULT CALLBACK window_proc(HWND hwnd, UINT message, WPARAM wp, LPARAM l
         case 'M': settings.mipmaps = !settings.mipmaps; break;
         case 'F': settings.fog = !settings.fog; break;
         case 'J': settings.threads = !settings.threads; break;
+        case 'V': settings.vsync = !settings.vsync; break;
         case 'H': settings.shadows = !settings.shadows; break;
         case 'P': settings.particles = !settings.particles; break;
         case 'L': settings.lantern = !settings.lantern; break;
@@ -882,6 +885,7 @@ static void draw_ui(double frame_ms, double render_ms, double fps)
         r3_ui_checkbox(&ui, "Mipmaps", &settings.mipmaps);
         r3_ui_checkbox(&ui, "Fog", &settings.fog);
         r3_ui_checkbox(&ui, threads_label, &settings.threads);
+        r3_ui_checkbox(&ui, "VSync", &settings.vsync);
         r3_ui_checkbox(&ui, "Stencil shadows", &settings.shadows);
         r3_ui_checkbox(&ui, "Particles", &settings.particles);
         r3_ui_checkbox(&ui, "Glass (alpha)", &settings.translucency);
@@ -903,10 +907,43 @@ static void draw_ui(double frame_ms, double render_ms, double fps)
     } else {
         r3_ui_text(&ui, 6 * s, 6 * s, gold, "R3D  %dx%d  %.0f fps  %.2f ms", width, height, fps, render_ms);
     }
-    const char *help = "F1 panel  RMB+WASD/QE fly  1-6 resolution  N/M/F/J/H/P/L/T toggles  Esc quit";
+    const char *help = "F1 panel  RMB+WASD/QE fly  1-6 resolution  N/M/F/J/V/H/P/L/T toggles  Esc quit";
     if (r3_ui_text_width(&ui, help) + 12 * s <= width) r3_ui_text(&ui, 6 * s, height - line - 4 * s, dim, "%s", help);
     (void)frame_ms;
     r3_ui_end(&ui);
+}
+
+/* ------------------------------------------------------------------------------------------------------------ */
+/* vsync: no frame drawn that the screen would never show                                                      */
+/* ------------------------------------------------------------------------------------------------------------ */
+
+#ifndef CREATE_WAITABLE_TIMER_HIGH_RESOLUTION
+#define CREATE_WAITABLE_TIMER_HIGH_RESOLUTION 0x00000002
+#endif
+
+static HANDLE frame_timer;
+static double next_frame;
+
+/* Waits for the screen after a frame has gone to the window. The window is composed by DWM in step with the
+   display, so waiting for its next composition is vsync: one frame per refresh, the rest of the time asleep (the
+   worker threads sleep too, between frames). Where DWM does not run (some remote sessions), a timer keeps the
+   frames to the display's refresh rate instead. */
+static void wait_for_display(void)
+{
+    if (SUCCEEDED(DwmFlush())) return;
+    if (!frame_timer) {
+        frame_timer = CreateWaitableTimerExW(NULL, NULL, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
+        if (!frame_timer) frame_timer = CreateWaitableTimerW(NULL, TRUE, NULL); /* before Windows 10 1803 */
+        if (!frame_timer) return;
+    }
+    HDC dc = GetDC(window);
+    int hz = GetDeviceCaps(dc, VREFRESH);
+    ReleaseDC(window, dc);
+    double period = 1.0 / (hz > 1 ? hz : 60), now = now_seconds();
+    next_frame = next_frame + period > now ? next_frame + period : now + period; /* late: start again from now */
+    LARGE_INTEGER due;
+    due.QuadPart = -(LONGLONG)((next_frame - now) * 1e7); /* relative, in 100 ns */
+    if (SetWaitableTimer(frame_timer, &due, 0, NULL, NULL, FALSE)) WaitForSingleObject(frame_timer, INFINITE);
 }
 
 int WINAPI WinMain(HINSTANCE instance, HINSTANCE previous, LPSTR command_line, int show)
@@ -1043,6 +1080,7 @@ int WINAPI WinMain(HINSTANCE instance, HINSTANCE previous, LPSTR command_line, i
         HDC dc = GetDC(window);
         present(dc);
         ReleaseDC(window, dc);
+        if (settings.vsync) wait_for_display();
         if (pending_resolution >= 0) { set_resolution(pending_resolution); pending_resolution = -1; }
 
         fps_frames++;

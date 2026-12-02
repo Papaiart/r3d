@@ -18,7 +18,7 @@ set(R3D_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/.." CACHE PATH "Folder of the R3D engi
 add_subdirectory(${R3D_ROOT} r3d) # as a subproject R3D builds only its libraries
 
 add_executable(r3d_win32_demo WIN32 main.c)
-target_link_libraries(r3d_win32_demo PRIVATE r3d::model user32 gdi32)
+target_link_libraries(r3d_win32_demo PRIVATE r3d::model user32 gdi32 dwmapi)
 target_include_directories(r3d_win32_demo PRIVATE ${R3D_ROOT}/support) # r3d_bmp.h for screenshots
 if(MSVC)
     target_compile_options(r3d_win32_demo PRIVATE /W4)
