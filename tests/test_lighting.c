@@ -23,7 +23,7 @@ static uint8_t stencil[W * W];
 static r3_clip_vertex scratch[64];
 static r3_context ctx;
 static uint16_t white_texels[4] = { 0xFFFF, 0xFFFF, 0xFFFF, 0xFFFF };
-static r3_texture white = { white_texels, 1, 1, NULL };
+static r3_texture white = { white_texels, 1, 1, NULL, 0 };
 
 static int R(uint16_t c) { return c >> 11; }
 static int G(uint16_t c) { return (c >> 5) & 63; }
@@ -91,7 +91,7 @@ static r3_normal_map constant_map(float x, float y, float z)
         constant_xyz[i * 3 + 1] = (int8_t)lrintf(y / length * 127.0f);
         constant_xyz[i * 3 + 2] = (int8_t)lrintf(z / length * 127.0f);
     }
-    r3_normal_map map = { constant_xyz, 1, 1 };
+    r3_normal_map map = { constant_xyz, 1, 1, 0 };
     return map;
 }
 
@@ -270,7 +270,7 @@ static void test_picture_and_speed(const char *out)
             brick_height[y * 64 + x] = (uint8_t)(mortar ? 0 : edge ? 150 + grain : 200 + grain);
             brick_texels[y * 64 + x] = mortar ? r3_rgb565(190, 185, 175) : r3_rgb565(165 + grain, 80 + grain / 2, 60);
         }
-    r3_texture bricks = { brick_texels, 6, 6, NULL };
+    r3_texture bricks = { brick_texels, 6, 6, NULL, 0 };
     r3_normal_map normals;
     r3_normal_map_from_height(&normals, brick_xyz, brick_height, 6, 6, 3.0f);
 

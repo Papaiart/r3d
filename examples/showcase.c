@@ -103,7 +103,7 @@ static void make_surfaces(void)
 }
 
 static uint16_t glass_texels[4] = { 0x7DDF, 0x7DDF, 0x7DDF, 0x7DDF }, copper_texels[4] = { 0xD48A, 0xD48A, 0xD48A, 0xD48A };
-static r3_texture glass = { glass_texels, 1, 1, NULL }, copper = { copper_texels, 1, 1, NULL };
+static r3_texture glass = { glass_texels, 1, 1, NULL, 0 }, copper = { copper_texels, 1, 1, NULL, 0 };
 
 static const r3_texture *resolve(void *user, r3_material *m)
 {

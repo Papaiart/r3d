@@ -162,4 +162,5 @@ void r3_particle_disc(r3_texture *texture, uint16_t *texels, uint8_t *alpha, int
     texture->texels = texels;
     texture->alpha = alpha;
     texture->width_bits = texture->height_bits = (uint8_t)size_bits;
+    texture->mip_levels = 0;
 }

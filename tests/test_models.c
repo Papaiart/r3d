@@ -770,7 +770,7 @@ static void test_iqm(const char *out)
     /* with a normal map the instance carries tangents and turns them with the bones */
     {
         static const int8_t flat_xyz[12] = { 0, 0, 127, 0, 0, 127, 0, 0, 127, 0, 0, 127 };
-        static const r3_normal_map flat = { flat_xyz, 1, 1 };
+        static const r3_normal_map flat = { flat_xyz, 1, 1, 0 };
         normal_map_for_resolver = &flat;
         r3_load_params bumped = params_with_resolver();
         bytes again = make_bar_iqm(&root, &upper, 1);

@@ -16,6 +16,7 @@ browser, on a handheld, a microcontroller with an FPU or a homebrew console ([do
 ## Features
 
 - Perspective-correct textured triangles, a 16-bit depth buffer, near and frustum clipping
+- Mipmaps, chosen per span, also for normal maps and sprites; alpha-cut textures keep their coverage
 - Per-vertex lighting: ambient plus up to 8 directional or point lights, and lightmaps on top
 - Normal maps that ride on the vertex lighting: plain Lambert per pixel for one light, for two multiplies and an add
 - Stencil shadow volumes
@@ -58,7 +59,7 @@ target_link_libraries(my_game PRIVATE r3d::model)   # renderer, UI, particles an
 | `r3d_model.h`, `r3d_model.c`, `r3d_obj.c`, `r3d_map.c`, `r3d_iqm.c` | Loaders and skinning (`r3d_model_internal.h` is private to them) |
 | `demo.c` | A benchmark: a lightmapped floor, two cubes and their shadows; prints ms per frame |
 | `examples/showcase.c` | The scene in the pictures |
-| `tests/` | Four test programs, run by `ctest`; `tests/assets` holds the exporter files they check against |
+| `tests/` | Five test programs, run by `ctest`; `tests/assets` holds the exporter files they check against |
 
 ## Drawing
 
@@ -97,6 +98,38 @@ tested but write no depth.
 A mesh may carry a lightmap (`r3_mesh.lightmap`, RGB565) addressed by the vertices' second texture coordinates
 (`lightmap_u`, `lightmap_v`): its light is added to the vertex lighting before the texture is multiplied by it.
 Bake it in any tool and hand it over as an `r3_texture`.
+
+## Mipmaps
+
+A texture may carry smaller copies of itself after the base level, each half the size of the one before. Every
+span of 16 pixels then reads the level whose texels come closest to one per pixel, so distant floors and walls
+stop shimmering:
+
+![A checkered floor running into the distance, without mipmaps on the left (moire) and with them on the right](docs/images/mipmaps.png)
+
+*Rendered by [tests/test_mipmaps.c](tests/test_mipmaps.c) at 320 x 120, shown at 2x.*
+
+```c
+static uint16_t texels[R3_MIP_TEXELS(6, 6)];          /* the 64 x 64 base level first, room for the rest after it */
+static uint8_t alpha[R3_MIP_TEXELS(6, 6)];            /* only for textures with alpha */
+r3_texture grate;
+r3_texture_build_mips(&grate, texels, alpha, 6, 6, 128);   /* 128: the alpha_cut it is drawn with, or 0 */
+
+static int8_t xyz[R3_MIP_TEXELS(6, 6) * 3];
+r3_normal_map_from_height(&bumps, xyz, height_pixels, 6, 6, 3.0f);
+r3_normal_map_build_mips(&bumps, xyz);
+```
+
+The chain takes a third more memory than the base level (`R3_MIP_TEXELS`, or `r3_mip_chain_size` at run time).
+Colours are averaged weighted by alpha, so see-through texels do not darken the edges around them. Given the cut,
+an alpha-cut texture is rescaled level by level so the same share of it stays solid: plain averages would make
+a grate's bars fade below the cut and vanish a few metres away. Sampling stays nearest-texel, so the step from
+one level to the next shows as a line across the floor.
+
+Textures without levels draw exactly as before, at the same speed. With levels, choosing them costs about 5 to 8
+percent on small textures that fit in the cache anyway (64 x 64 on a desktop CPU), and the frame time stops
+growing with the texture size: on the benchmark floor at 320 x 240 a 1024 x 1024 texture draws in 0.90 ms with
+mipmaps and 0.94 ms without. On CPUs with small caches (handhelds, microcontrollers) the break-even comes sooner.
 
 ## Normal maps
 
@@ -221,8 +254,9 @@ big-endian CPUs and on those that fault on unaligned access.
 
 ## Tests
 
-`ctest` runs four programs: the loaders against real exporter files plus fuzzing, blending and particles,
-normal mapping against plain Lambert, and every UI widget by mouse and by keys. Their expected values are worked
+`ctest` runs five programs: the loaders against real exporter files plus fuzzing, blending and particles,
+normal mapping against plain Lambert, mipmap building and which level each surface reads, and every UI widget
+by mouse and by keys. Their expected values are worked
 out by hand, not recorded from the renderer, and each test was checked by breaking the code it guards. To check
 the IQM conventions against the IQM project's own sample, download `mrfixit.iqm` from the
 [IQM repository](https://github.com/lsalzman/iqm/tree/master/demo) and configure with

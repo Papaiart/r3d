@@ -20,6 +20,12 @@ enum { PLANE_NEAR, PLANE_RIGHT, PLANE_LEFT, PLANE_TOP, PLANE_BOTTOM, PLANE_COUNT
 
 typedef struct { float x, y, attr[ATTR_COUNT]; } screen_vertex;
 
+/* what a span needs to read one mip level of a texture, worked out once per mesh */
+typedef struct {
+    uint32_t offset, width_bits, height_bits, u_mask, v_mask;
+    float u_scale, v_scale; /* base level texels to this level's, in 16.16 */
+} mip_level;
+
 typedef struct {
     const r3_texture *texture, *lightmap;
     int attribute_count;
@@ -28,11 +34,63 @@ typedef struct {
     int alpha_cut;
     int opacity; /* 0..256 */
     const r3_normal_map *normal_map;
+    /* mip levels in use (clamped); the tables are filled in when levels > 0 */
+    int texture_levels, normal_levels;
+    mip_level texture_mips[R3_MAX_MIP_LEVELS + 1];
+    uint32_t normal_offsets[R3_MAX_MIP_LEVELS + 1];
 } raster_state;
 
+/* the size of a side at a mip level: halves each level, down to 1 (bits 0) */
+static int level_bits(int bits, int level) { return bits > level ? bits - level : 0; }
+
+/* how many levels after the base a texture of this size can have, and how many of those are asked for */
+static int usable_levels(int width_bits, int height_bits, int asked)
+{
+    int most = width_bits > height_bits ? width_bits : height_bits;
+    if (most > R3_MAX_MIP_LEVELS) most = R3_MAX_MIP_LEVELS;
+    return asked < most ? asked : most;
+}
+
+static void level_offsets(uint32_t *offsets, int width_bits, int height_bits, int levels)
+{
+    offsets[0] = 0;
+    for (int k = 1; k <= levels; k++)
+        offsets[k] = offsets[k - 1] + (1u << (level_bits(width_bits, k - 1) + level_bits(height_bits, k - 1)));
+}
+
+static void mip_table(mip_level *table, int width_bits, int height_bits, int levels)
+{
+    uint32_t offset = 0;
+    for (int k = 0; k <= levels; k++) {
+        mip_level *m = &table[k];
+        m->offset = offset;
+        m->width_bits = (uint32_t)level_bits(width_bits, k);
+        m->height_bits = (uint32_t)level_bits(height_bits, k);
+        m->u_mask = (1u << m->width_bits) - 1;
+        m->v_mask = (1u << m->height_bits) - 1;
+        m->u_scale = FIXED_ONE / (float)(1 << (width_bits - (int)m->width_bits));
+        m->v_scale = FIXED_ONE / (float)(1 << (height_bits - (int)m->height_bits));
+        offset += 1u << (m->width_bits + m->height_bits);
+    }
+}
+
+/* floor(x / 2) for negative x too */
+static int floor_half(int x) { return x >= 0 ? x / 2 : -((1 - x) / 2); }
+
+/* round(log2(sqrt(rho2))): the mip level for rho2 = the squared texel step per pixel */
+static int mip_lod(float rho2)
+{
+    if (!(rho2 < 1e18f)) rho2 = 1e18f; /* huge, infinite or NaN */
+    /* floor(log2(rho2 * 2)) is the float's exponent field (zero and denormals come out at -127: level 0) */
+    float twice = rho2 * 2.0f;
+    uint32_t bits;
+    memcpy(&bits, &twice, sizeof bits);
+    return floor_half((int)(bits >> 23) - 127);
+}
+
 static const uint16_t white_texel = 0xFFFF, black_texel = 0x0000;
-static const r3_texture white_texture = { &white_texel, 0, 0, NULL };
-static const r3_texture black_texture = { &black_texel, 0, 0, NULL };
+static const r3_texture white_texture = { &white_texel, 0, 0, NULL, 0 };
+static const r3_texture black_texture = { &black_texel, 0, 0, NULL, 0 };
 
 /* 0..255 -> 0..256, so that 255 means "all of it" in a >> 8 multiply */
 static int unit_256(int value) { return value + (value >> 7); }
@@ -304,8 +362,18 @@ static void stencil_span(r3_context *ctx, int y, int x_begin, int x_end,
     }
 }
 
-static void shaded_span(r3_context *ctx, int y, int x_begin, int x_end,
-                        const float *base, const float *dx, const float *dy, const raster_state *rs)
+#if defined(_MSC_VER)
+#define R3_FORCE_INLINE static __forceinline
+#elif defined(__GNUC__)
+#define R3_FORCE_INLINE static inline __attribute__((always_inline))
+#else
+#define R3_FORCE_INLINE static inline
+#endif
+
+/* Compiled twice, with mipped a constant: choosing a level per span makes the texture pointer and masks change
+   inside the span loop, and the pixel loops of textures without mip levels should not pay for that. */
+R3_FORCE_INLINE void shaded_span(r3_context *ctx, int y, int x_begin, int x_end, const float *base,
+                                 const float *dx, const float *dy, const raster_state *rs, const int mipped)
 {
     float px = x_begin + 0.5f, py = y + 0.5f;
     float inv_w = base[ATTR_INV_W] + dx[ATTR_INV_W] * px + dy[ATTR_INV_W] * py;
@@ -324,9 +392,10 @@ static void shaded_span(r3_context *ctx, int y, int x_begin, int x_end,
     uint32_t depth_value = depth_at(ctx, base, dx, dy, px, py);
     int32_t depth_step = (int32_t)(dx[ATTR_INV_W] * ctx->depth_scale);
 
+    const int base_width_bits = rs->texture->width_bits, base_height_bits = rs->texture->height_bits;
     const uint16_t *texels = rs->texture->texels, *lumels = rs->lightmap->texels;
-    uint32_t texture_width_bits = rs->texture->width_bits, lightmap_width_bits = rs->lightmap->width_bits;
-    uint32_t texture_u_mask = (1u << texture_width_bits) - 1, texture_v_mask = (1u << rs->texture->height_bits) - 1;
+    uint32_t texture_width_bits = (uint32_t)base_width_bits, lightmap_width_bits = rs->lightmap->width_bits;
+    uint32_t texture_u_mask = (1u << texture_width_bits) - 1, texture_v_mask = (1u << base_height_bits) - 1;
     uint32_t lightmap_u_mask = (1u << lightmap_width_bits) - 1, lightmap_v_mask = (1u << rs->lightmap->height_bits) - 1;
 
     int offset = y * ctx->width + x_begin;
@@ -334,6 +403,8 @@ static void shaded_span(r3_context *ctx, int y, int x_begin, int x_end,
     uint16_t *depth = ctx->depth + offset;
 
     const uint8_t *alpha = rs->texture->alpha;
+    const uint16_t *const base_texels = texels;
+    const uint8_t *const base_alpha = alpha;
     const r3_blend blend = rs->blend;
     const int alpha_cut = rs->alpha_cut, opacity = rs->opacity;
     const r3_normal_map *normal_map = rs->normal_map;
@@ -348,7 +419,7 @@ static void shaded_span(r3_context *ctx, int y, int x_begin, int x_end,
         normals = normal_map->xyz;
         normal_width_bits = normal_map->width_bits;
         normal_u_shift = 16 + texture_width_bits - normal_map->width_bits;
-        normal_v_shift = 16 + rs->texture->height_bits - normal_map->height_bits;
+        normal_v_shift = 16 + (uint32_t)base_height_bits - normal_map->height_bits;
         normal_u_mask = (1u << normal_map->width_bits) - 1;
         normal_v_mask = (1u << normal_map->height_bits) - 1;
 #define START(attr) (int32_t)((base[attr] + dx[attr] * px + dy[attr] * py) * FIXED_ONE)
@@ -368,16 +439,78 @@ static void shaded_span(r3_context *ctx, int y, int x_begin, int x_end,
     int32_t u = (int32_t)(u_over_w * w * FIXED_ONE), v = (int32_t)(v_over_w * w * FIXED_ONE);
     int32_t lu = (int32_t)(lu_over_w * w * FIXED_ONE), lv = (int32_t)(lv_over_w * w * FIXED_ONE);
 
+    /* u and v count texels of the mip level in use (16.16), so the lookup below stays a shift by 16; the scales
+       take the base level's coordinates to that level's */
+    const int normal_lod_offset = normal_map ? (int)normal_map->width_bits - base_width_bits : 0;
+    int texture_level = 0, normal_level = 0;
+    uint32_t texture_height_bits = (uint32_t)base_height_bits;
+    float u_scale = FIXED_ONE, v_scale = FIXED_ONE;
+
+    /* Texels per pixel. With U = u/w and W = 1/w, u = U / W and du/dx = (dU/dx * W - U * dW/dx) * w^2. Along a
+       row the bracket stays the same for x (its own x derivative cancels), and for y it changes by a fixed
+       amount per pixel, so a span needs a few multiplies: |d/dx| and |d/dy| squared are across * w^4 and
+       down * w^4. The level comes from their geometric mean: on a floor seen at a low angle the steps down the
+       screen are far longer than across it, and the longer one alone blurs the floor flat, the way GPUs without
+       anisotropic filtering do; the mean keeps the detail across and lets a little aliasing through down. It is
+       kept within 8 : 1 of the longer step, so a texture that does not change across at all still gets levels. */
+    float across = 0.0f, down_u = 0.0f, down_v = 0.0f, down_u_step = 0.0f, down_v_step = 0.0f;
+    if (mipped) {
+        float across_u = dx[ATTR_U] * inv_w - u_over_w * dx[ATTR_INV_W];
+        float across_v = dx[ATTR_V] * inv_w - v_over_w * dx[ATTR_INV_W];
+        across = across_u * across_u + across_v * across_v;
+        down_u = dy[ATTR_U] * inv_w - u_over_w * dy[ATTR_INV_W];
+        down_v = dy[ATTR_V] * inv_w - v_over_w * dy[ATTR_INV_W];
+        down_u_step = dy[ATTR_U] * dx[ATTR_INV_W] - dx[ATTR_U] * dy[ATTR_INV_W];
+        down_v_step = dy[ATTR_V] * dx[ATTR_INV_W] - dx[ATTR_V] * dy[ATTR_INV_W];
+    }
+
     int remaining = x_end - x_begin;
     while (remaining > 0) {
         int n = remaining < R3_SPAN_LENGTH ? remaining : R3_SPAN_LENGTH;
+        if (mipped) {
+            float down = down_u * down_u + down_v * down_v, w2 = w * w;
+            float longer = across > down ? across : down, mean = sqrtf(across * down);
+            if (mean < longer * (1.0f / 64.0f)) mean = longer * (1.0f / 64.0f); /* at most 8 : 1 apart */
+            int lod = mip_lod(mean * w2 * w2);
+            down_u += down_u_step * (float)n;
+            down_v += down_v_step * (float)n;
+            int level = clamp_int(lod, 0, rs->texture_levels);
+            int normal = normals ? clamp_int(lod + normal_lod_offset, 0, rs->normal_levels) : 0;
+            if (level != texture_level) {
+                const mip_level *m = &rs->texture_mips[level];
+                texture_level = level;
+                texture_width_bits = m->width_bits;
+                texture_height_bits = m->height_bits;
+                texels = base_texels + m->offset;
+                alpha = base_alpha ? base_alpha + m->offset : NULL;
+                texture_u_mask = m->u_mask;
+                texture_v_mask = m->v_mask;
+                u_scale = m->u_scale;
+                v_scale = m->v_scale;
+                u = (int32_t)(u_over_w * w * u_scale);
+                v = (int32_t)(v_over_w * w * v_scale);
+                normal_level = -1; /* the normal map's shifts depend on the texture level too */
+            }
+            if (normals && normal != normal_level) {
+                /* the normal map's own level, reached from the texture level's coordinates */
+                normal_level = normal;
+                normals = normal_map->xyz + 3 * (size_t)rs->normal_offsets[normal];
+                uint32_t wb = (uint32_t)level_bits(normal_map->width_bits, normal);
+                uint32_t hb = (uint32_t)level_bits(normal_map->height_bits, normal);
+                normal_width_bits = wb;
+                normal_u_shift = 16 + texture_width_bits - wb;
+                normal_v_shift = 16 + texture_height_bits - hb;
+                normal_u_mask = (1u << wb) - 1;
+                normal_v_mask = (1u << hb) - 1;
+            }
+        }
         inv_w += dx[ATTR_INV_W] * n;
         u_over_w += dx[ATTR_U] * n;
         v_over_w += dx[ATTR_V] * n;
         lu_over_w += dx[ATTR_LIGHTMAP_U] * n;
         lv_over_w += dx[ATTR_LIGHTMAP_V] * n;
         w = 1.0f / (inv_w > 1e-6f ? inv_w : 1e-6f);
-        int32_t u_next = (int32_t)(u_over_w * w * FIXED_ONE), v_next = (int32_t)(v_over_w * w * FIXED_ONE);
+        int32_t u_next = (int32_t)(u_over_w * w * u_scale), v_next = (int32_t)(v_over_w * w * v_scale);
         int32_t lu_next = (int32_t)(lu_over_w * w * FIXED_ONE), lv_next = (int32_t)(lv_over_w * w * FIXED_ONE);
         int32_t u_step, v_step, lu_step, lv_step;
         if (n == R3_SPAN_LENGTH) {
@@ -461,6 +594,18 @@ static void shaded_span(r3_context *ctx, int y, int x_begin, int x_end,
     }
 }
 
+static void shaded_span_flat(r3_context *ctx, int y, int x_begin, int x_end, const float *base, const float *dx,
+                             const float *dy, const raster_state *rs)
+{
+    shaded_span(ctx, y, x_begin, x_end, base, dx, dy, rs, 0);
+}
+
+static void shaded_span_mipped(r3_context *ctx, int y, int x_begin, int x_end, const float *base, const float *dx,
+                               const float *dy, const raster_state *rs)
+{
+    shaded_span(ctx, y, x_begin, x_end, base, dx, dy, rs, 1);
+}
+
 static void raster_triangle(r3_context *ctx, const screen_vertex *v0, const screen_vertex *v1, const screen_vertex *v2,
                             const raster_state *rs, int stencil_delta)
 {
@@ -485,6 +630,7 @@ static void raster_triangle(r3_context *ctx, const screen_vertex *v0, const scre
     int y_end = clamp_int((int)ceilf(bottom->y - 0.5f), 0, ctx->height);
     if (y_begin >= y_end) return;
 
+    const int mipped = rs->texture_levels > 0 || rs->normal_levels > 0;
     float long_slope = (bottom->x - top->x) / (bottom->y - top->y);
     float upper_slope = mid->y > top->y ? (mid->x - top->x) / (mid->y - top->y) : 0.0f;
     float lower_slope = bottom->y > mid->y ? (bottom->x - mid->x) / (bottom->y - mid->y) : 0.0f;
@@ -499,7 +645,8 @@ static void raster_triangle(r3_context *ctx, const screen_vertex *v0, const scre
         int x_end = clamp_int((int)ceilf(right - 0.5f), 0, ctx->width);
         if (x_begin >= x_end) continue;
         if (rs->stencil_mode) stencil_span(ctx, y, x_begin, x_end, base, dx, dy, stencil_delta);
-        else shaded_span(ctx, y, x_begin, x_end, base, dx, dy, rs);
+        else if (mipped) shaded_span_mipped(ctx, y, x_begin, x_end, base, dx, dy, rs);
+        else shaded_span_flat(ctx, y, x_begin, x_end, base, dx, dy, rs);
     }
 }
 
@@ -615,11 +762,17 @@ void r3_draw_mesh(r3_context *ctx, const r3_mesh *mesh, const r3_mat4 *model)
         mesh->lightmap ? mesh->lightmap : &black_texture,
         normal_map ? ATTR_COUNT : ATTR_BASIC_COUNT, 0,
         mesh->blend, mesh->alpha_cut, 256 - unit_256(mesh->transparency),
-        normal_map
+        normal_map, 0, 0, { { 0 } }, { 0 } /* mip levels: below */
     };
     if (mesh->blend != R3_BLEND_OPAQUE) {
         if (rs.opacity == 0) return;
         ctx->blend_phase++;
+    }
+    rs.texture_levels = usable_levels(rs.texture->width_bits, rs.texture->height_bits, rs.texture->mip_levels);
+    if (rs.texture_levels) mip_table(rs.texture_mips, rs.texture->width_bits, rs.texture->height_bits, rs.texture_levels);
+    if (normal_map) {
+        rs.normal_levels = usable_levels(normal_map->width_bits, normal_map->height_bits, normal_map->mip_levels);
+        if (rs.normal_levels) level_offsets(rs.normal_offsets, normal_map->width_bits, normal_map->height_bits, rs.normal_levels);
     }
     float texture_width = (float)(1 << rs.texture->width_bits), texture_height = (float)(1 << rs.texture->height_bits);
     float lightmap_width = (float)(1 << rs.lightmap->width_bits), lightmap_height = (float)(1 << rs.lightmap->height_bits);
@@ -700,7 +853,7 @@ void r3_draw_shadow_volume(r3_context *ctx, const r3_mesh *mesh, const r3_mat4 *
         to_clip(ctx, add(world, scale(away, extrusion)), &scratch[i * 2 + 1]);
     }
 
-    raster_state rs = { &white_texture, &black_texture, 1, 1, R3_BLEND_OPAQUE, 0, 256, NULL };
+    raster_state rs = { &white_texture, &black_texture, 1, 1, R3_BLEND_OPAQUE, 0, 256, NULL, 0, 0, { { 0 } }, { 0 } };
     for (int t = 0; t < mesh->triangle_count; t++) {
         if (!triangle_faces_light(mesh, t, local_light, is_point)) continue;
         const uint16_t *idx = &mesh->indices[t * 3];
@@ -733,10 +886,9 @@ void r3_draw_sprites(r3_context *ctx, const r3_sprite *sprites, int count, const
                      uint8_t alpha_cut)
 {
     const r3_texture *t = texture ? texture : &white_texture;
-    const uint16_t *texels = t->texels;
-    const uint8_t *alpha = t->alpha;
-    const uint32_t width_bits = t->width_bits;
-    const int texture_width = 1 << t->width_bits, texture_height = 1 << t->height_bits;
+    const int levels = usable_levels(t->width_bits, t->height_bits, t->mip_levels);
+    uint32_t offsets[R3_MAX_MIP_LEVELS + 1];
+    level_offsets(offsets, t->width_bits, t->height_bits, levels);
     for (int s = 0; s < count; s++) {
         const r3_sprite *sprite = &sprites[s];
         if (blend != R3_BLEND_OPAQUE && sprite->a == 0) continue;
@@ -762,6 +914,17 @@ void r3_draw_sprites(r3_context *ctx, const r3_sprite *sprites, int count, const
 
         uint16_t z = (uint16_t)((uint32_t)(inv_w * ctx->depth_scale) >> DEPTH_SHIFT);
         const uint32_t phase = ctx->blend_phase++;
+        /* one mip level for the whole sprite: it faces the camera, so texels per pixel are the same everywhere */
+        float base_texels_x = (float)(1 << t->width_bits) / (2.0f * half);
+        float base_texels_y = (float)(1 << t->height_bits) / (2.0f * half);
+        int level = levels ? clamp_int(mip_lod(base_texels_x > base_texels_y ? base_texels_x * base_texels_x
+                                                                              : base_texels_y * base_texels_y),
+                                       0, levels)
+                           : 0;
+        const uint32_t width_bits = (uint32_t)level_bits(t->width_bits, level);
+        const int texture_width = 1 << width_bits, texture_height = 1 << level_bits(t->height_bits, level);
+        const uint16_t *texels = t->texels + offsets[level];
+        const uint8_t *alpha = t->alpha ? t->alpha + offsets[level] : NULL;
         float texels_x = (float)texture_width / (2.0f * half), texels_y = (float)texture_height / (2.0f * half);
         if (texels_x > (float)texture_width) texels_x = (float)texture_width; /* smaller than a pixel */
         if (texels_y > (float)texture_height) texels_y = (float)texture_height;
@@ -866,6 +1029,7 @@ void r3_normal_map_from_rgb(r3_normal_map *map, int8_t *xyz, const uint8_t *rgb,
     map->xyz = xyz;
     map->width_bits = (uint8_t)width_bits;
     map->height_bits = (uint8_t)height_bits;
+    map->mip_levels = 0;
 }
 
 void r3_normal_map_from_height(r3_normal_map *map, int8_t *xyz, const uint8_t *height, int width_bits,
@@ -883,6 +1047,124 @@ void r3_normal_map_from_height(r3_normal_map *map, int8_t *xyz, const uint8_t *h
     map->xyz = xyz;
     map->width_bits = (uint8_t)width_bits;
     map->height_bits = (uint8_t)height_bits;
+    map->mip_levels = 0;
+}
+
+int r3_mip_chain_size(int width_bits, int height_bits)
+{
+    int levels = width_bits > height_bits ? width_bits : height_bits, total = 0;
+    for (int k = 0; k <= levels; k++) total += 1 << (level_bits(width_bits, k) + level_bits(height_bits, k));
+    return total;
+}
+
+/* The 2 x 2 block of the level above that a texel of the next level covers (1 x 2 or 2 x 1 once a side is at 1). */
+static void source_block(int x, int y, int source_width_bits, int width_bits, int source_height_bits, int height_bits,
+                         uint32_t index[4])
+{
+    int x0 = source_width_bits > width_bits ? x * 2 : x, x1 = source_width_bits > width_bits ? x * 2 + 1 : x;
+    int y0 = source_height_bits > height_bits ? y * 2 : y, y1 = source_height_bits > height_bits ? y * 2 + 1 : y;
+    index[0] = (uint32_t)y0 << source_width_bits | (uint32_t)x0;
+    index[1] = (uint32_t)y0 << source_width_bits | (uint32_t)x1;
+    index[2] = (uint32_t)y1 << source_width_bits | (uint32_t)x0;
+    index[3] = (uint32_t)y1 << source_width_bits | (uint32_t)x1;
+}
+
+/* how many alpha values reach the cut */
+static int passing(const uint8_t *alpha, int count, int cut)
+{
+    int n = 0;
+    for (int i = 0; i < count; i++) n += alpha[i] >= cut;
+    return n;
+}
+
+/* Rescales a level's alpha so that as near to wanted of its count values as can be reach the cut
+   (coverage-preserving mipmaps): finds the threshold t with that many values at or above it and maps t to the cut.
+   Equal values pass or fail together, so a grate finer than a texel is all solid or all gone: whichever is nearer. */
+static void keep_coverage(uint8_t *alpha, int count, int cut, int wanted)
+{
+    int histogram[256] = { 0 };
+    for (int i = 0; i < count; i++) histogram[alpha[i]]++;
+    int threshold = 256, at_or_above = 0; /* at_or_above values are >= threshold */
+    while (threshold > 1) {
+        int more = at_or_above + histogram[threshold - 1];
+        if (more >= wanted) {
+            if (more - wanted <= wanted - at_or_above) threshold--; /* a tie keeps the texels */
+            break;
+        }
+        at_or_above = more;
+        threshold--;
+    }
+    if (threshold == cut) return;
+    for (int i = 0; i < count; i++) {
+        int scaled = alpha[i] * cut / threshold; /* threshold -> cut exactly, anything below it stays below */
+        alpha[i] = (uint8_t)(scaled > 255 ? 255 : scaled);
+    }
+}
+
+void r3_texture_build_mips(r3_texture *texture, uint16_t *texels, uint8_t *alpha, int width_bits, int height_bits,
+                           uint8_t alpha_cut)
+{
+    int levels = usable_levels(width_bits, height_bits, R3_MAX_MIP_LEVELS);
+    int base_count = 1 << (width_bits + height_bits);
+    float base_coverage = alpha && alpha_cut ? (float)passing(alpha, base_count, alpha_cut) / (float)base_count : 0.0f;
+    uint32_t source = 0, target = (uint32_t)base_count;
+    for (int k = 1; k <= levels; k++) {
+        int source_wb = level_bits(width_bits, k - 1), source_hb = level_bits(height_bits, k - 1);
+        int wb = level_bits(width_bits, k), hb = level_bits(height_bits, k);
+        for (int y = 0; y < 1 << hb; y++)
+            for (int x = 0; x < 1 << wb; x++) {
+                uint32_t index[4];
+                source_block(x, y, source_wb, wb, source_hb, hb, index);
+                int r = 0, g = 0, b = 0, weight = 0, plain_r = 0, plain_g = 0, plain_b = 0;
+                for (int i = 0; i < 4; i++) {
+                    uint16_t c = texels[source + index[i]];
+                    int a = alpha ? alpha[source + index[i]] : 255;
+                    int cr = c >> 11, cg = (c >> 5) & 63, cb = c & 31;
+                    r += cr * a; g += cg * a; b += cb * a; weight += a;
+                    plain_r += cr; plain_g += cg; plain_b += cb;
+                }
+                int coverage = weight;
+                /* all four see-through: their plain average, so blending still has a sensible colour */
+                if (weight == 0) { r = plain_r; g = plain_g; b = plain_b; weight = 4; }
+                uint32_t out = target + ((uint32_t)y << wb | (uint32_t)x);
+                texels[out] = (uint16_t)(((r + weight / 2) / weight) << 11 | ((g + weight / 2) / weight) << 5 |
+                                         ((b + weight / 2) / weight));
+                if (alpha) alpha[out] = (uint8_t)((coverage + 2) / 4);
+            }
+        int count = 1 << (wb + hb);
+        if (alpha && alpha_cut) keep_coverage(alpha + target, count, alpha_cut, (int)(base_coverage * (float)count + 0.5f));
+        source = target;
+        target += (uint32_t)count;
+    }
+    texture->texels = texels;
+    texture->alpha = alpha;
+    texture->width_bits = (uint8_t)width_bits;
+    texture->height_bits = (uint8_t)height_bits;
+    texture->mip_levels = (uint8_t)levels;
+}
+
+void r3_normal_map_build_mips(r3_normal_map *map, int8_t *xyz)
+{
+    int width_bits = map->width_bits, height_bits = map->height_bits;
+    int levels = usable_levels(width_bits, height_bits, R3_MAX_MIP_LEVELS);
+    uint32_t source = 0, target = 1u << (width_bits + height_bits);
+    for (int k = 1; k <= levels; k++) {
+        int source_wb = level_bits(width_bits, k - 1), source_hb = level_bits(height_bits, k - 1);
+        int wb = level_bits(width_bits, k), hb = level_bits(height_bits, k);
+        for (int y = 0; y < 1 << hb; y++)
+            for (int x = 0; x < 1 << wb; x++) {
+                uint32_t index[4];
+                source_block(x, y, source_wb, wb, source_hb, hb, index);
+                float sum[3] = { 0.0f, 0.0f, 0.0f };
+                for (int i = 0; i < 4; i++)
+                    for (int c = 0; c < 3; c++) sum[c] += xyz[3 * (size_t)(source + index[i]) + c];
+                store_normal(xyz + 3 * (size_t)(target + ((uint32_t)y << wb | (uint32_t)x)), sum[0], sum[1], sum[2]);
+            }
+        source = target;
+        target += 1u << (wb + hb);
+    }
+    map->xyz = xyz;
+    map->mip_levels = (uint8_t)levels;
 }
 
 void r3_fill_rect(r3_context *ctx, int x, int y, int width, int height, uint16_t color, uint8_t alpha)

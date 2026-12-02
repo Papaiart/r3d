@@ -9,14 +9,24 @@
 
 #define R3_MAX_LIGHTS 8
 #define R3_SPAN_LENGTH 16
+#define R3_MAX_MIP_LEVELS 15 /* levels after the base: enough for 32768 texels a side */
 
 typedef struct { float x, y, z; } r3_vec3;
 typedef struct { float m[16]; } r3_mat4;
 
+/*
+ * Mipmaps: mip_levels smaller copies follow the base level in texels (and in alpha), each half the size of the one
+ * before in both directions, down to 1 (a side already at 1 stays 1). Every span of R3_SPAN_LENGTH pixels picks the
+ * level whose texels come closest to one per pixel (the geometric mean of the steps across and down the screen),
+ * so distant surfaces stop shimmering and read the texture in order. Sampling stays nearest-texel, so the switch
+ * from one level to the next shows as a line. r3_texture_build_mips fills them in; 0 levels draws the base
+ * everywhere, as before.
+ */
 typedef struct {
     const uint16_t *texels;
     uint8_t width_bits, height_bits;
     const uint8_t *alpha; /* optional coverage per texel, same layout as texels (255 = solid); NULL = solid */
+    uint8_t mip_levels;   /* smaller levels after the base (0 = none) */
 } r3_texture;
 
 typedef struct {
@@ -32,6 +42,7 @@ typedef struct {
 typedef struct {
     const int8_t *xyz;
     uint8_t width_bits, height_bits;
+    uint8_t mip_levels; /* as in r3_texture; r3_normal_map_build_mips fills them in */
 } r3_normal_map;
 
 /*
@@ -132,6 +143,27 @@ void r3_normal_map_from_rgb(r3_normal_map *map, int8_t *xyz, const uint8_t *rgb,
    45 degrees). Wraps at the edges, like the texture lookup. */
 void r3_normal_map_from_height(r3_normal_map *map, int8_t *xyz, const uint8_t *height, int width_bits,
                                int height_bits, float strength);
+
+/* Texels in a texture of this size with every mip level down to 1 x 1: about 4/3 of the base. The macro is a
+   constant expression, for static arrays; the function gives the same at run time. */
+#define R3_MIP_TEXELS(width_bits, height_bits)                                                                     \
+    ((4 * (1 << ((width_bits) + (height_bits))) - R3_MIP_TAIL_(width_bits, height_bits)) / 3 +                    \
+     R3_MIP_TAIL_(width_bits, height_bits) - 1)
+#define R3_MIP_TAIL_(w, h) (1 << ((w) > (h) ? (w) - (h) : (h) - (w))) /* once the short side is 1: 1 x 2^k */
+int r3_mip_chain_size(int width_bits, int height_bits);
+/*
+ * Builds the full mip chain after the base level, in place: texels (and alpha, if not NULL) hold the base level
+ * at the start and have room for r3_mip_chain_size texels. Each level averages 2 x 2 texels of the one before,
+ * colours weighted by alpha so that see-through texels do not bleed their colour into the edges.
+ * alpha_cut: the cut the texture will be drawn with, or 0. Plain averages thin out an alpha-cut texture with
+ * distance (a grate's bars fade below the cut); with the cut given, each level's alpha is rescaled so that the
+ * same share of it passes the cut as of the base. Fills in texture, mip_levels included.
+ */
+void r3_texture_build_mips(r3_texture *texture, uint16_t *texels, uint8_t *alpha, int width_bits, int height_bits,
+                           uint8_t alpha_cut);
+/* The same for a normal map made by r3_normal_map_from_rgb or _from_height: xyz has room for 3 bytes times
+   r3_mip_chain_size. Each level averages 2 x 2 normals and normalizes the result; sets map->mip_levels. */
+void r3_normal_map_build_mips(r3_normal_map *map, int8_t *xyz);
 void r3_draw_mesh(r3_context *ctx, const r3_mesh *mesh, const r3_mat4 *model);
 void r3_draw_shadow_volume(r3_context *ctx, const r3_mesh *mesh, const r3_mat4 *model, const r3_light *light, float extrusion);
 void r3_apply_shadows(r3_context *ctx);

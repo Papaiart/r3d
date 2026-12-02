@@ -74,7 +74,7 @@ static uint8_t checker_alpha[4] = { 255, 0, 0, 255 }, mixed_alpha[4] = { 255, 12
 
 static void test_alpha_cut(void)
 {
-    r3_texture cut = { red_texels, 1, 1, checker_alpha }, green = { green_texels, 1, 1, NULL };
+    r3_texture cut = { red_texels, 1, 1, checker_alpha, 0 }, green = { green_texels, 1, 1, NULL, 0 };
     reset(0x001F);
     draw_quad(2, -2, &cut, R3_BLEND_OPAQUE, 128, 0);
     CHECK(R(pixel(16, 16)) == 30 && B(pixel(16, 16)) == 0 && depth_at(16, 16) > 0, "kept texel drawn, depth written");
@@ -95,7 +95,7 @@ static void test_alpha_cut(void)
 
 static void test_alpha_blend(void)
 {
-    r3_texture white = { white_texels, 1, 1, NULL }, mixed = { white_texels, 1, 1, mixed_alpha };
+    r3_texture white = { white_texels, 1, 1, NULL, 0 }, mixed = { white_texels, 1, 1, mixed_alpha, 0 };
     /* transparency 128 -> opacity 256 - 129 = 127: r 0 + 30*127/256 = 14, g 62*127/256 = 30, b 31 + (30-31)*127/256 = 30 */
     reset(0x001F);
     draw_quad(2, -2, &white, R3_BLEND_ALPHA, 0, 128);
@@ -124,7 +124,7 @@ static void test_alpha_blend(void)
 
 static void test_additive(void)
 {
-    r3_texture quarter = { white_texels, 1, 1, quarter_alpha }, white = { white_texels, 1, 1, NULL };
+    r3_texture quarter = { white_texels, 1, 1, quarter_alpha, 0 }, white = { white_texels, 1, 1, NULL, 0 };
     /* over r 16: + 30*64/256 = 7 -> 23; g + 62*64/256 = 15; b + 7 */
     reset(r3_rgb565(128, 0, 0));
     draw_quad(2, -2, &quarter, R3_BLEND_ADD, 0, 0);
@@ -137,7 +137,7 @@ static void test_additive(void)
 
 static void test_depth_order(void)
 {
-    r3_texture red = { red_texels, 1, 1, NULL }, white = { white_texels, 1, 1, NULL }, green = { green_texels, 1, 1, NULL };
+    r3_texture red = { red_texels, 1, 1, NULL, 0 }, white = { white_texels, 1, 1, NULL, 0 }, green = { green_texels, 1, 1, NULL, 0 };
     /* translucent behind something opaque is hidden */
     reset(0x0000);
     draw_quad(2, -2, &red, R3_BLEND_OPAQUE, 0, 0);
@@ -173,7 +173,7 @@ static void test_sprites(void)
     CHECK(about(R(pixel(32, 32)), 15) && depth_at(32, 32) == 0, "additive sprite (%d)", R(pixel(32, 32)));
 
     /* hidden behind a nearer opaque quad */
-    r3_texture green = { green_texels, 1, 1, NULL };
+    r3_texture green = { green_texels, 1, 1, NULL, 0 };
     reset(0x0000);
     draw_quad(1, -1, &green, R3_BLEND_OPAQUE, 0, 0);
     s.a = 255;
@@ -213,7 +213,7 @@ static void average_block(int x0, int y0, float *r, float *g, float *b)
 static void test_no_hue_drift(void)
 {
     static uint16_t grey_texels[4] = { 0x8410, 0x8410, 0x8410, 0x8410 }; /* lit at full light: r 15, g 31, b 15 */
-    r3_texture grey = { grey_texels, 1, 1, NULL };
+    r3_texture grey = { grey_texels, 1, 1, NULL, 0 };
     float r, g, b;
     reset(0x0000);
     for (int i = 0; i < 80; i++) draw_quad(2, -2, &grey, R3_BLEND_ALPHA, 0, 236); /* opacity 19/256 each */
@@ -494,8 +494,8 @@ static void test_scene(const char *out)
             fence_alpha[y * 32 + x] = bar ? 255 : 0;
         }
     for (int i = 0; i < 4; i++) glass_texels[i] = r3_rgb565(150, 210, 255);
-    r3_texture floor_texture = { floor_texels, 6, 6, NULL }, fence_texture = { fence_texels, 5, 5, fence_alpha };
-    r3_texture glass_texture = { glass_texels, 1, 1, NULL }, disc;
+    r3_texture floor_texture = { floor_texels, 6, 6, NULL, 0 }, fence_texture = { fence_texels, 5, 5, fence_alpha, 0 };
+    r3_texture glass_texture = { glass_texels, 1, 1, NULL, 0 }, disc;
     r3_particle_disc(&disc, disc_texels, disc_alpha, 5, 0.0f);
 
     r3_vertex floor_v[4], fence_v[4], glass_v[4];

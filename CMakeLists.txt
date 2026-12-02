@@ -75,6 +75,10 @@ if(R3D_BUILD_TESTS)
     target_link_libraries(r3d_test_lighting PRIVATE r3d_model)
     add_test(NAME r3d_lighting COMMAND r3d_test_lighting ${R3D_TEST_OUTPUT})
 
+    add_executable(r3d_test_mipmaps tests/test_mipmaps.c)
+    target_link_libraries(r3d_test_mipmaps PRIVATE r3d)
+    add_test(NAME r3d_mipmaps COMMAND r3d_test_mipmaps ${R3D_TEST_OUTPUT})
+
     add_executable(r3d_test_ui tests/test_ui.c)
     target_link_libraries(r3d_test_ui PRIVATE r3d)
     add_test(NAME r3d_ui COMMAND r3d_test_ui ${R3D_TEST_OUTPUT})

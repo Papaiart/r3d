@@ -7,6 +7,7 @@
  *   - stencil shadow volumes from a crate and a floating cube, cast by the flickering fire
  *   - fire, sparks and smoke particles (additive and alpha-blended sprites)
  *   - alpha-cut grate and alpha-blended glass
+ *   - mipmaps on every texture, normal map and the particles, so distant surfaces do not shimmer
  *   - up to 8 dynamic lights: the fire, an orbiting blue lamp, a moonlight and your own lantern
  *   - the immediate-mode UI with mouse and keyboard
  *   - the internal resolution can be switched live from 320x180 up to 1920x1080
@@ -14,7 +15,7 @@
  * The RGB565 colour buffer goes to the window as it is: GDI takes 565 directly with BI_BITFIELDS.
  *
  * Controls: F1 panel on/off, right mouse + WASD/QE to fly (Shift = faster), 1-6 resolution, N normal maps,
- * H shadows, P particles, L lantern, T camera tour, F12 screenshot, Esc quit.
+ * M mipmaps, H shadows, P particles, L lantern, T camera tour, F12 screenshot, Esc quit.
  */
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
@@ -40,22 +41,27 @@
 static uint32_t noise_state = 1;
 static int noise(void) { noise_state = noise_state * 1103515245u + 12345u; return (int)((noise_state >> 16) & 255); }
 
+/* 64 x 64 with room for the mip levels after the base: texels, alpha and normals */
 typedef struct {
-    uint16_t texels[64 * 64];
-    uint8_t height[64 * 64], alpha[64 * 64];
-    int8_t xyz[64 * 64 * 3];
+    uint16_t texels[R3_MIP_TEXELS(6, 6)];
+    uint8_t height[64 * 64], alpha[R3_MIP_TEXELS(6, 6)];
+    int8_t xyz[R3_MIP_TEXELS(6, 6) * 3];
     r3_texture texture;
     r3_normal_map normals;
+    uint8_t texture_levels, normal_levels; /* what the build made, for switching mipmaps off and on */
 } surface;
 
 static surface bricks, tiles, stone, grate, wood, metal;
 
-static void finish_surface(surface *s, float strength, int with_alpha)
+/* alpha_cut: the cut the level draws the texture with (the .map loader cuts "{" textures at 128), so its mip
+   levels keep the grate's bars */
+static void finish_surface(surface *s, float strength, int with_alpha, uint8_t alpha_cut)
 {
-    s->texture.texels = s->texels;
-    s->texture.width_bits = s->texture.height_bits = 6;
-    s->texture.alpha = with_alpha ? s->alpha : NULL;
+    r3_texture_build_mips(&s->texture, s->texels, with_alpha ? s->alpha : NULL, 6, 6, alpha_cut);
     r3_normal_map_from_height(&s->normals, s->xyz, s->height, 6, 6, strength);
+    r3_normal_map_build_mips(&s->normals, s->xyz);
+    s->texture_levels = s->texture.mip_levels;
+    s->normal_levels = s->normals.mip_levels;
 }
 
 static void make_surfaces(void)
@@ -92,16 +98,16 @@ static void make_surfaces(void)
             metal.height[i] = (uint8_t)(rivet ? 255 : seam_m ? 0 : 120 + grain / 4);
             metal.texels[i] = seam_m ? r3_rgb565(60, 65, 70) : r3_rgb565(150 + grain, 175 + grain, 190 + grain);
         }
-    finish_surface(&bricks, 3.0f, 0);
-    finish_surface(&tiles, 2.0f, 0);
-    finish_surface(&stone, 2.0f, 0);
-    finish_surface(&wood, 2.5f, 0);
-    finish_surface(&grate, 3.0f, 1);
-    finish_surface(&metal, 3.0f, 0);
+    finish_surface(&bricks, 3.0f, 0, 0);
+    finish_surface(&tiles, 2.0f, 0, 0);
+    finish_surface(&stone, 2.0f, 0, 0);
+    finish_surface(&wood, 2.5f, 0, 0);
+    finish_surface(&grate, 3.0f, 1, 128);
+    finish_surface(&metal, 3.0f, 0, 0);
 }
 
 static uint16_t glass_texels[4] = { 0x7DDF, 0x7DDF, 0x7DDF, 0x7DDF }, copper_texels[4] = { 0xD48A, 0xD48A, 0xD48A, 0xD48A };
-static r3_texture glass = { glass_texels, 1, 1, NULL }, copper = { copper_texels, 1, 1, NULL };
+static r3_texture glass = { glass_texels, 1, 1, NULL, 0 }, copper = { copper_texels, 1, 1, NULL, 0 };
 
 static const r3_texture *resolve(void *user, r3_material *m)
 {
@@ -178,9 +184,10 @@ static int have_fire_light, have_blue_light;
 static r3_emitter fire, smoke, sparks;
 static r3_particle fire_p[600], smoke_p[300], spark_p[300];
 static r3_sprite fire_s[600], smoke_s[300], spark_s[300];
-static uint16_t disc_texels[32 * 32];
-static uint8_t disc_alpha[32 * 32];
+static uint16_t disc_texels[R3_MIP_TEXELS(5, 5)];
+static uint8_t disc_alpha[R3_MIP_TEXELS(5, 5)];
 static r3_texture disc;
+static uint8_t disc_levels;
 static int scratch_capacity;
 static r3_clip_vertex *scratch;
 
@@ -278,6 +285,8 @@ static int load_scene(const char *assets)
 
     /* particles */
     r3_particle_disc(&disc, disc_texels, disc_alpha, 5, 0.0f);
+    r3_texture_build_mips(&disc, disc_texels, disc_alpha, 5, 5, 0);
+    disc_levels = disc.mip_levels;
     r3_emitter_desc d;
     memset(&d, 0, sizeof d);
     d.rate = 240.0f;
@@ -329,9 +338,9 @@ static const int resolutions[][2] = { { 320, 180 }, { 480, 270 }, { 640, 360 }, 
 
 static struct {
     int resolution;
-    int show_panel, tour, normal_maps, shadows, particles, translucency, animate, lantern, moonlight;
+    int show_panel, tour, normal_maps, shadows, particles, translucency, animate, lantern, moonlight, mipmaps;
     float ambient, shadow_darkness, fov_degrees, time_scale;
-} settings = { 2, 1, 1, 1, 1, 1, 1, 1, 0, 1, 0.13f, 0.5f, 65.0f, 1.0f };
+} settings = { 2, 1, 1, 1, 1, 1, 1, 1, 0, 1, 1, 0.13f, 0.5f, 65.0f, 1.0f };
 
 static struct { r3_vec3 eye; float yaw, pitch; } camera;
 
@@ -402,8 +411,20 @@ static void draw(const r3_mesh *m, const r3_mat4 *model)
     triangles_drawn += m->triangle_count;
 }
 
+/* Mipmaps off means 0 levels: the renderer then reads the base level everywhere, as without mipmaps. */
+static void apply_mipmaps(int on)
+{
+    surface *all[] = { &bricks, &tiles, &stone, &grate, &wood, &metal };
+    for (int i = 0; i < (int)(sizeof all / sizeof all[0]); i++) {
+        all[i]->texture.mip_levels = on ? all[i]->texture_levels : 0;
+        all[i]->normals.mip_levels = on ? all[i]->normal_levels : 0;
+    }
+    disc.mip_levels = on ? disc_levels : 0;
+}
+
 static void render_scene(float t)
 {
+    apply_mipmaps(settings.mipmaps);
     triangles_drawn = 0;
     r3_vec3 f = camera_forward();
     r3_vec3 target = r3_vec3_make(camera.eye.x + f.x, camera.eye.y + f.y, camera.eye.z + f.z);
@@ -598,6 +619,7 @@ static LRESULT CALLBACK window_proc(HWND hwnd, UINT message, WPARAM wp, LPARAM l
         case VK_F1: settings.show_panel = !settings.show_panel; break;
         case VK_F12: screenshot_requested = 1; break;
         case 'N': settings.normal_maps = !settings.normal_maps; break;
+        case 'M': settings.mipmaps = !settings.mipmaps; break;
         case 'H': settings.shadows = !settings.shadows; break;
         case 'P': settings.particles = !settings.particles; break;
         case 'L': settings.lantern = !settings.lantern; break;
@@ -694,6 +716,7 @@ static void draw_ui(double frame_ms, double render_ms, double fps)
         if (r3_ui_button(&ui, "Resolution +")) pending_resolution = settings.resolution + 1;
         if (r3_ui_button(&ui, "Resolution -")) pending_resolution = settings.resolution - 1;
         r3_ui_checkbox(&ui, "Normal maps", &settings.normal_maps);
+        r3_ui_checkbox(&ui, "Mipmaps", &settings.mipmaps);
         r3_ui_checkbox(&ui, "Stencil shadows", &settings.shadows);
         r3_ui_checkbox(&ui, "Particles", &settings.particles);
         r3_ui_checkbox(&ui, "Glass (alpha)", &settings.translucency);
@@ -714,7 +737,7 @@ static void draw_ui(double frame_ms, double render_ms, double fps)
     } else {
         r3_ui_text(&ui, 6 * s, 6 * s, gold, "R3D  %dx%d  %.0f fps  %.2f ms", width, height, fps, render_ms);
     }
-    const char *help = "F1 panel  RMB+WASD/QE fly  1-6 resolution  N/H/P/L/T toggles  Esc quit";
+    const char *help = "F1 panel  RMB+WASD/QE fly  1-6 resolution  N/M/H/P/L/T toggles  Esc quit";
     if (r3_ui_text_width(&ui, help) + 12 * s <= width) r3_ui_text(&ui, 6 * s, height - line - 4 * s, dim, "%s", help);
     (void)frame_ms;
     r3_ui_end(&ui);
