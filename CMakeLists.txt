@@ -22,8 +22,8 @@ function(r3d_warnings target)
     endif()
 endfunction()
 
-# The renderer and the particle emitters: no allocation, no I/O, only libc math.
-add_library(r3d STATIC r3d.c r3d.h r3d_particles.c r3d_particles.h)
+# The renderer, the particle emitters and the UI: no allocation, no I/O, only libc.
+add_library(r3d STATIC r3d.c r3d.h r3d_particles.c r3d_particles.h r3d_ui.c r3d_ui.h r3d_font.h)
 add_library(r3d::r3d ALIAS r3d)
 target_include_directories(r3d PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
 target_compile_features(r3d PUBLIC c_std_99)
@@ -63,4 +63,12 @@ if(R3D_BUILD_TESTS)
     add_executable(r3d_test_effects tests/test_effects.c)
     target_link_libraries(r3d_test_effects PRIVATE r3d_model)
     add_test(NAME r3d_effects COMMAND r3d_test_effects ${R3D_TEST_OUTPUT})
+
+    add_executable(r3d_test_lighting tests/test_lighting.c)
+    target_link_libraries(r3d_test_lighting PRIVATE r3d_model)
+    add_test(NAME r3d_lighting COMMAND r3d_test_lighting ${R3D_TEST_OUTPUT})
+
+    add_executable(r3d_test_ui tests/test_ui.c)
+    target_link_libraries(r3d_test_ui PRIVATE r3d)
+    add_test(NAME r3d_ui COMMAND r3d_test_ui ${R3D_TEST_OUTPUT})
 endif()

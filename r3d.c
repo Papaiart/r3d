@@ -2,7 +2,12 @@
 #include <math.h>
 #include <string.h>
 
-enum { ATTR_INV_W, ATTR_U, ATTR_V, ATTR_LIGHTMAP_U, ATTR_LIGHTMAP_V, ATTR_R, ATTR_G, ATTR_B, ATTR_COUNT };
+enum {
+    ATTR_INV_W, ATTR_U, ATTR_V, ATTR_LIGHTMAP_U, ATTR_LIGHTMAP_V, ATTR_R, ATTR_G, ATTR_B,
+    ATTR_BASIC_COUNT, /* what a mesh without a normal map interpolates */
+    ATTR_DIFFUSE_R = ATTR_BASIC_COUNT, ATTR_DIFFUSE_G, ATTR_DIFFUSE_B, ATTR_SLOPE_U, ATTR_SLOPE_V,
+    ATTR_COUNT
+};
 enum { PLANE_NEAR, PLANE_RIGHT, PLANE_LEFT, PLANE_TOP, PLANE_BOTTOM, PLANE_COUNT };
 
 #define MAX_POLYGON_VERTICES (3 + PLANE_COUNT)
@@ -18,6 +23,7 @@ typedef struct {
     r3_blend blend;
     int alpha_cut;
     int opacity; /* 0..256 */
+    const r3_normal_map *normal_map;
 } raster_state;
 
 static const uint16_t white_texel = 0xFFFF, black_texel = 0x0000;
@@ -233,6 +239,7 @@ static void lerp_clip_vertex(const r3_clip_vertex *a, const r3_clip_vertex *b, f
 #define LERP(field) out->field = a->field + (b->field - a->field) * t
     LERP(x); LERP(y); LERP(w); LERP(u); LERP(v);
     LERP(lightmap_u); LERP(lightmap_v); LERP(r); LERP(g); LERP(b);
+    LERP(diffuse_r); LERP(diffuse_g); LERP(diffuse_b); LERP(slope_u); LERP(slope_v);
 #undef LERP
 }
 
@@ -264,6 +271,12 @@ static void project(const r3_context *ctx, const r3_clip_vertex *c, screen_verte
     s->attr[ATTR_R] = c->r;
     s->attr[ATTR_G] = c->g;
     s->attr[ATTR_B] = c->b;
+    if (attribute_count == ATTR_BASIC_COUNT) return;
+    s->attr[ATTR_DIFFUSE_R] = c->diffuse_r; /* like r, g, b: linear on screen, as Gouraud shading is */
+    s->attr[ATTR_DIFFUSE_G] = c->diffuse_g;
+    s->attr[ATTR_DIFFUSE_B] = c->diffuse_b;
+    s->attr[ATTR_SLOPE_U] = c->slope_u;
+    s->attr[ATTR_SLOPE_V] = c->slope_v;
 }
 
 static int clamp_int(int value, int low, int high) { return value < low ? low : value > high ? high : value; }
@@ -319,7 +332,29 @@ static void shaded_span(r3_context *ctx, int y, int x_begin, int x_end,
     const uint8_t *alpha = rs->texture->alpha;
     const r3_blend blend = rs->blend;
     const int alpha_cut = rs->alpha_cut, opacity = rs->opacity;
-    const int plain = blend == R3_BLEND_OPAQUE && (alpha_cut == 0 || !alpha);
+    const r3_normal_map *normal_map = rs->normal_map;
+    const int plain = blend == R3_BLEND_OPAQUE && (alpha_cut == 0 || !alpha) && !normal_map;
+
+    /* normal map: sampled with the texture's coordinates, rescaled to its own size */
+    const int8_t *normals = NULL;
+    uint32_t normal_u_shift = 0, normal_v_shift = 0, normal_u_mask = 0, normal_v_mask = 0, normal_width_bits = 0;
+    int32_t dr = 0, dg = 0, db = 0, dr_step = 0, dg_step = 0, db_step = 0;
+    int32_t su = 0, sv = 0, su_step = 0, sv_step = 0;
+    if (normal_map) {
+        normals = normal_map->xyz;
+        normal_width_bits = normal_map->width_bits;
+        normal_u_shift = 16 + texture_width_bits - normal_map->width_bits;
+        normal_v_shift = 16 + rs->texture->height_bits - normal_map->height_bits;
+        normal_u_mask = (1u << normal_map->width_bits) - 1;
+        normal_v_mask = (1u << normal_map->height_bits) - 1;
+#define START(attr) (int32_t)((base[attr] + dx[attr] * px + dy[attr] * py) * FIXED_ONE)
+        dr = START(ATTR_DIFFUSE_R); dg = START(ATTR_DIFFUSE_G); db = START(ATTR_DIFFUSE_B);
+        su = START(ATTR_SLOPE_U); sv = START(ATTR_SLOPE_V);
+#undef START
+        dr_step = (int32_t)(dx[ATTR_DIFFUSE_R] * FIXED_ONE); dg_step = (int32_t)(dx[ATTR_DIFFUSE_G] * FIXED_ONE);
+        db_step = (int32_t)(dx[ATTR_DIFFUSE_B] * FIXED_ONE);
+        su_step = (int32_t)(dx[ATTR_SLOPE_U] * FIXED_ONE); sv_step = (int32_t)(dx[ATTR_SLOPE_V] * FIXED_ONE);
+    }
     const uint32_t phase = ctx->blend_phase;
     const uint8_t *dither_row = dither[(y + (int)(phase >> 2)) & 3];
     const int dither_x = x_begin + (int)phase;
@@ -349,13 +384,13 @@ static void shaded_span(r3_context *ctx, int y, int x_begin, int x_end,
             lu_step = (lu_next - lu) / n; lv_step = (lv_next - lv) / n;
         }
 #define TEXEL_INDEX ((((uint32_t)v >> 16) & texture_v_mask) << texture_width_bits | (((uint32_t)u >> 16) & texture_u_mask))
-#define LIT(texel)                                                                                                   \
+#define LIT(texel, extra_r, extra_g, extra_b)                                                                         \
     do {                                                                                                             \
         uint16_t lumel = lumels[((((uint32_t)lv >> 16) & lightmap_v_mask) << lightmap_width_bits) |                  \
                                 (((uint32_t)lu >> 16) & lightmap_u_mask)];                                           \
-        int light_r = ((lumel >> 8) & 0xF8) + (r >> 16);                                                             \
-        int light_g = ((lumel >> 3) & 0xFC) + (g >> 16);                                                             \
-        int light_b = ((lumel << 3) & 0xF8) + (b >> 16);                                                             \
+        int light_r = ((lumel >> 8) & 0xF8) + (r >> 16) + (extra_r);                                                 \
+        int light_g = ((lumel >> 3) & 0xFC) + (g >> 16) + (extra_g);                                                 \
+        int light_b = ((lumel << 3) & 0xF8) + (b >> 16) + (extra_b);                                                 \
         light_r &= ~(light_r >> 31); light_g &= ~(light_g >> 31); light_b &= ~(light_b >> 31);                       \
         if (light_r > 255) light_r = 255;                                                                            \
         if (light_g > 255) light_g = 255;                                                                            \
@@ -369,7 +404,7 @@ static void shaded_span(r3_context *ctx, int y, int x_begin, int x_end,
                 if (z > *depth) {
                     *depth = z;
                     uint16_t texel = texels[TEXEL_INDEX], lit;
-                    LIT(texel);
+                    LIT(texel, 0, 0, 0);
                     *color = lit;
                 }
                 u += u_step; v += v_step; lu += lu_step; lv += lv_step;
@@ -386,7 +421,19 @@ static void shaded_span(r3_context *ctx, int y, int x_begin, int x_end,
                     int coverage = alpha ? alpha[index] : 255;
                     if (coverage >= alpha_cut) {
                         uint16_t texel = texels[index], lit;
-                        LIT(texel);
+                        int extra_r = 0, extra_g = 0, extra_b = 0;
+                        if (normals) {
+                            /* the diffuse part scaled by n . L / L.z, with L = (slope_u, slope_v, 1) */
+                            const int8_t *texel_normal = normals + 3 * ((((uint32_t)v >> normal_v_shift) & normal_v_mask) << normal_width_bits |
+                                                             (((uint32_t)u >> normal_u_shift) & normal_u_mask));
+                            int tilt = ((texel_normal[2] * 256 + texel_normal[0] * (su >> 8) +
+                                         texel_normal[1] * (sv >> 8)) * 516 + 32768) >> 16; /* / 127, rounded */
+                            tilt = clamp_int(tilt, 0, 1024);
+                            extra_r = ((dr >> 16) * tilt) >> 8;
+                            extra_g = ((dg >> 16) * tilt) >> 8;
+                            extra_b = ((db >> 16) * tilt) >> 8;
+                        }
+                        LIT(texel, extra_r, extra_g, extra_b);
                         if (blend == R3_BLEND_OPAQUE) {
                             *depth = z;
                             *color = lit;
@@ -398,6 +445,7 @@ static void shaded_span(r3_context *ctx, int y, int x_begin, int x_end,
                 }
                 u += u_step; v += v_step; lu += lu_step; lv += lv_step;
                 r += r_step; g += g_step; b += b_step;
+                dr += dr_step; dg += dg_step; db += db_step; su += su_step; sv += sv_step;
                 depth_value += (uint32_t)depth_step;
                 color++; depth++;
             }
@@ -511,14 +559,59 @@ static void light_vertex(const r3_context *ctx, r3_vec3 position, r3_vec3 normal
     out->b = sum.z >= 1.0f ? 255.0f : sum.z * 255.0f;
 }
 
+/* The same lights split for normal mapping: ambient into r, g, b, the diffuse part into diffuse_*, and the
+   direction the diffuse light comes from, weighted by what each light gives, in the surface frame
+   (tangent, bitangent towards the top of the image, normal) as slopes L.x / L.z and L.y / L.z. */
+static void light_vertex_bumped(const r3_context *ctx, r3_vec3 position, r3_vec3 normal, r3_vec3 tangent,
+                                r3_vec3 bitangent, r3_clip_vertex *out)
+{
+    r3_vec3 diffuse = r3_vec3_make(0.0f, 0.0f, 0.0f), direction = diffuse;
+    for (int i = 0; i < ctx->light_count; i++) {
+        const r3_light *light = &ctx->lights[i];
+        r3_vec3 to_light;
+        float attenuation = 1.0f;
+        if (light->type == R3_LIGHT_POINT) {
+            r3_vec3 delta = sub(light->position, position);
+            float distance = sqrtf(dot(delta, delta));
+            if (distance >= light->range || distance <= 0.0f) continue;
+            to_light = scale(delta, 1.0f / distance);
+            attenuation = 1.0f - distance / light->range;
+            attenuation *= attenuation;
+        } else {
+            to_light = scale(light->direction, -1.0f);
+        }
+        float lambert = dot(normal, to_light);
+        if (lambert <= 0.0f) continue;
+        r3_vec3 gives = scale(light->color, lambert * attenuation);
+        diffuse = add(diffuse, gives);
+        direction = add(direction, scale(to_light, (gives.x + gives.y + gives.z) / lambert));
+    }
+    out->r = ctx->ambient.x >= 1.0f ? 255.0f : ctx->ambient.x * 255.0f;
+    out->g = ctx->ambient.y >= 1.0f ? 255.0f : ctx->ambient.y * 255.0f;
+    out->b = ctx->ambient.z >= 1.0f ? 255.0f : ctx->ambient.z * 255.0f;
+    out->diffuse_r = diffuse.x >= 4.0f ? 1020.0f : diffuse.x * 255.0f;
+    out->diffuse_g = diffuse.y >= 4.0f ? 1020.0f : diffuse.y * 255.0f;
+    out->diffuse_b = diffuse.z >= 4.0f ? 1020.0f : diffuse.z * 255.0f;
+    float along = dot(direction, normal);
+    if (along > 0.0f) {
+        float su = dot(direction, tangent) / along, sv = dot(direction, bitangent) / along;
+        out->slope_u = su < -8.0f ? -8.0f : su > 8.0f ? 8.0f : su;
+        out->slope_v = sv < -8.0f ? -8.0f : sv > 8.0f ? 8.0f : sv;
+    } else {
+        out->slope_u = out->slope_v = 0.0f;
+    }
+}
+
 void r3_draw_mesh(r3_context *ctx, const r3_mesh *mesh, const r3_mat4 *model)
 {
     if (mesh->vertex_count > ctx->scratch_capacity) return;
+    const r3_normal_map *normal_map = mesh->normal_map && mesh->tangents ? mesh->normal_map : NULL;
     raster_state rs = {
         mesh->texture ? mesh->texture : &white_texture,
         mesh->lightmap ? mesh->lightmap : &black_texture,
-        ATTR_COUNT, 0,
-        mesh->blend, mesh->alpha_cut, 256 - unit_256(mesh->transparency)
+        normal_map ? ATTR_COUNT : ATTR_BASIC_COUNT, 0,
+        mesh->blend, mesh->alpha_cut, 256 - unit_256(mesh->transparency),
+        normal_map
     };
     if (mesh->blend != R3_BLEND_OPAQUE) {
         if (rs.opacity == 0) return;
@@ -537,7 +630,20 @@ void r3_draw_mesh(r3_context *ctx, const r3_mesh *mesh, const r3_mat4 *model)
         target->v = source->v * texture_height;
         target->lightmap_u = source->lightmap_u * lightmap_width;
         target->lightmap_v = source->lightmap_v * lightmap_height;
-        light_vertex(ctx, world, normal, target);
+        if (!normal_map) {
+            light_vertex(ctx, world, normal, target);
+            continue;
+        }
+        /* the bitangent is transformed, not rebuilt with a cross product, so a mirroring model matrix keeps it */
+        const float *t = mesh->tangents + (size_t)i * 4;
+        r3_vec3 local_tangent = r3_vec3_make(t[0], t[1], t[2]);
+        r3_vec3 local_bitangent = scale(cross(source->normal, local_tangent), t[3]);
+        r3_vec3 tangent = transform_direction(model, local_tangent);
+        tangent = r3_vec3_normalize(sub(tangent, scale(normal, dot(normal, tangent))));
+        r3_vec3 bitangent = transform_direction(model, local_bitangent);
+        bitangent = sub(bitangent, scale(normal, dot(normal, bitangent)));
+        bitangent = r3_vec3_normalize(sub(bitangent, scale(tangent, dot(tangent, bitangent))));
+        light_vertex_bumped(ctx, world, normal, tangent, bitangent, target);
     }
     const uint16_t *indices = mesh->indices;
     for (int t = 0; t < mesh->triangle_count; t++, indices += 3)
@@ -590,7 +696,7 @@ void r3_draw_shadow_volume(r3_context *ctx, const r3_mesh *mesh, const r3_mat4 *
         to_clip(ctx, add(world, scale(away, extrusion)), &scratch[i * 2 + 1]);
     }
 
-    raster_state rs = { &white_texture, &black_texture, 1, 1, R3_BLEND_OPAQUE, 0, 256 };
+    raster_state rs = { &white_texture, &black_texture, 1, 1, R3_BLEND_OPAQUE, 0, 256, NULL };
     for (int t = 0; t < mesh->triangle_count; t++) {
         if (!triangle_faces_light(mesh, t, local_light, is_point)) continue;
         const uint16_t *idx = &mesh->indices[t * 3];
@@ -686,5 +792,115 @@ void r3_draw_sprites(r3_context *ctx, const r3_sprite *sprites, int count, const
                 }
             }
         }
+    }
+}
+
+void r3_mesh_build_tangents(const r3_mesh *mesh, float *tangents)
+{
+    /* accumulate dP/du and dP/dv over the triangles around each vertex (area weighted), then make the tangent
+       perpendicular to the normal and record which way the bitangent runs */
+    memset(tangents, 0, (size_t)mesh->vertex_count * 4 * sizeof *tangents);
+    for (int t = 0; t < mesh->triangle_count; t++) {
+        const uint16_t *idx = &mesh->indices[t * 3];
+        const r3_vertex *a = &mesh->vertices[idx[0]], *b = &mesh->vertices[idx[1]], *c = &mesh->vertices[idx[2]];
+        r3_vec3 e1 = sub(b->position, a->position), e2 = sub(c->position, a->position);
+        float du1 = b->u - a->u, dv1 = b->v - a->v, du2 = c->u - a->u, dv2 = c->v - a->v;
+        float det = du1 * dv2 - du2 * dv1;
+        if (det == 0.0f || !isfinite(det)) continue;
+        float k = 1.0f / det;
+        r3_vec3 along_u = scale(sub(scale(e1, dv2), scale(e2, dv1)), k);
+        r3_vec3 along_v = scale(sub(scale(e2, du1), scale(e1, du2)), k);
+        float area = sqrtf(dot(cross(e1, e2), cross(e1, e2)));
+        along_u = scale(r3_vec3_normalize(along_u), area);
+        along_v = scale(r3_vec3_normalize(along_v), area);
+        for (int corner = 0; corner < 3; corner++) {
+            float *out = tangents + (size_t)idx[corner] * 4;
+            out[0] += along_u.x; out[1] += along_u.y; out[2] += along_u.z;
+            /* w collects the bitangent's agreement with "towards the top of the image" (= -dP/dv) */
+            r3_vec3 n = mesh->vertices[idx[corner]].normal;
+            out[3] += dot(cross(n, r3_vec3_normalize(along_u)), scale(along_v, -1.0f));
+        }
+    }
+    for (int i = 0; i < mesh->vertex_count; i++) {
+        float *out = tangents + (size_t)i * 4;
+        r3_vec3 n = r3_vec3_normalize(mesh->vertices[i].normal);
+        r3_vec3 t = r3_vec3_make(out[0], out[1], out[2]);
+        t = sub(t, scale(n, dot(n, t)));
+        if (dot(t, t) < 1e-12f) { /* no usable texture coordinates: any direction along the surface */
+            t = fabsf(n.x) < 0.9f ? r3_vec3_make(1.0f, 0.0f, 0.0f) : r3_vec3_make(0.0f, 1.0f, 0.0f);
+            t = sub(t, scale(n, dot(n, t)));
+        }
+        t = r3_vec3_normalize(t);
+        out[0] = t.x; out[1] = t.y; out[2] = t.z;
+        out[3] = out[3] < 0.0f ? -1.0f : 1.0f;
+    }
+}
+
+static int8_t to_signed_byte(float value)
+{
+    float scaled = value * 127.0f;
+    return (int8_t)(scaled >= 127.0f ? 127 : scaled <= -127.0f ? -127 : (int)(scaled + (scaled >= 0.0f ? 0.5f : -0.5f)));
+}
+
+static void store_normal(int8_t *out, float x, float y, float z)
+{
+    float length = sqrtf(x * x + y * y + z * z);
+    if (!(length > 0.0f)) { x = 0.0f; y = 0.0f; z = 1.0f; length = 1.0f; }
+    out[0] = to_signed_byte(x / length);
+    out[1] = to_signed_byte(y / length);
+    out[2] = to_signed_byte(z / length);
+}
+
+void r3_normal_map_from_rgb(r3_normal_map *map, int8_t *xyz, const uint8_t *rgb, int width_bits, int height_bits,
+                            int green_down)
+{
+    int count = 1 << (width_bits + height_bits);
+    for (int i = 0; i < count; i++) {
+        float x = rgb[i * 3] / 127.5f - 1.0f, y = rgb[i * 3 + 1] / 127.5f - 1.0f, z = rgb[i * 3 + 2] / 127.5f - 1.0f;
+        store_normal(xyz + i * 3, x, green_down ? -y : y, z);
+    }
+    map->xyz = xyz;
+    map->width_bits = (uint8_t)width_bits;
+    map->height_bits = (uint8_t)height_bits;
+}
+
+void r3_normal_map_from_height(r3_normal_map *map, int8_t *xyz, const uint8_t *height, int width_bits,
+                               int height_bits, float strength)
+{
+    int width = 1 << width_bits, rows = 1 << height_bits;
+    for (int y = 0; y < rows; y++)
+        for (int x = 0; x < width; x++) {
+            int left = height[y * width + ((x - 1) & (width - 1))], right = height[y * width + ((x + 1) & (width - 1))];
+            int above = height[((y - 1) & (rows - 1)) * width + x], below = height[((y + 1) & (rows - 1)) * width + x];
+            float slope_x = (float)(right - left) / (2.0f * 255.0f) * strength;   /* rise towards +u */
+            float slope_up = (float)(above - below) / (2.0f * 255.0f) * strength; /* rise towards the top */
+            store_normal(xyz + (y * width + x) * 3, -slope_x, -slope_up, 1.0f);
+        }
+    map->xyz = xyz;
+    map->width_bits = (uint8_t)width_bits;
+    map->height_bits = (uint8_t)height_bits;
+}
+
+void r3_fill_rect(r3_context *ctx, int x, int y, int width, int height, uint16_t color, uint8_t alpha)
+{
+    if (!alpha || width <= 0 || height <= 0) return;
+    /* clip in 64 bits: x + width must not overflow for rectangles far off screen */
+    int64_t x0 = x, y0 = y, x1 = (int64_t)x + width, y1 = (int64_t)y + height;
+    if (x0 < 0) x0 = 0;
+    if (y0 < 0) y0 = 0;
+    if (x1 > ctx->width) x1 = ctx->width;
+    if (y1 > ctx->height) y1 = ctx->height;
+    if (x0 >= x1 || y0 >= y1) return;
+    const uint32_t phase = ctx->blend_phase++;
+    const int a = unit_256(alpha);
+    for (int64_t row = y0; row < y1; row++) {
+        uint16_t *pixel = ctx->color + row * ctx->width + x0;
+        if (alpha == 255) {
+            for (int64_t column = x0; column < x1; column++) *pixel++ = color;
+            continue;
+        }
+        const uint8_t *dither_row = dither[(row + (phase >> 2)) & 3];
+        for (int64_t column = x0; column < x1; column++, pixel++)
+            *pixel = blend_pixel(color, *pixel, a, R3_BLEND_ALPHA, dither_row[(column + phase) & 3]);
     }
 }

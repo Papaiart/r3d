@@ -30,6 +30,8 @@ static uint16_t texel_pool[MAX_TEXTURES][64 * 64];
 static r3_texture textures[MAX_TEXTURES];
 static int texture_count, resolver_calls;
 
+static const r3_normal_map *normal_map_for_resolver; /* given to every material while set */
+
 static const r3_texture *resolve(void *user, r3_material *material)
 {
     (void)user;
@@ -50,6 +52,7 @@ static const r3_texture *resolve(void *user, r3_material *material)
             if (x < 4) { texels[y * 64 + x] = r3_rgb565(20, 20, 20); continue; }     /* left columns: black */
             texels[y * 64 + x] = r3_rgb565(r * k / 255, g * k / 255, b * k / 255);
         }
+    material->normal_map = normal_map_for_resolver;
     r3_texture *t = &textures[texture_count++];
     t->texels = texels;
     t->width_bits = 6;
@@ -706,6 +709,41 @@ static void test_iqm(const char *out)
     r3_skin_instance_free(&instance);
     r3_skin_free(&skin);
     free(file.data);
+
+    /* with a normal map the instance carries tangents and turns them with the bones */
+    {
+        static const int8_t flat_xyz[12] = { 0, 0, 127, 0, 0, 127, 0, 0, 127, 0, 0, 127 };
+        static const r3_normal_map flat = { flat_xyz, 1, 1 };
+        normal_map_for_resolver = &flat;
+        r3_load_params bumped = params_with_resolver();
+        bytes again = make_bar_iqm(&root, &upper, 1);
+        r3_skin skin2;
+        ok = r3_load_iqm(&skin2, again.data, again.size, &bumped);
+        normal_map_for_resolver = NULL;
+        CHECK(ok && skin2.model.meshes[0].tangents, "IQM mesh gets tangents with a normal map");
+        if (ok) {
+            r3_skin_instance turned;
+            CHECK(r3_skin_instance_init(&turned, &skin2) && turned.tangents, "instance has its own tangents");
+            r3_skin_sample(&turned, 0, 5.0f);
+            r3_skin_apply(&turned);
+            int perpendicular = 1, unit = 1, moved = 0;
+            for (int i = 0; i < skin2.model.vertex_count; i++) {
+                /* vertices on one bone turn rigidly; blended ones (ring 2) shrink, as their normals do, and
+                   r3_draw_mesh renormalizes both - so check the rigid ones */
+                if (skin2.blend_weights[i * 4] != 255) continue;
+                const float *t = turned.tangents + i * 4, *bind_t = skin2.model.meshes[0].tangents + i * 4;
+                r3_vec3 n = turned.vertices[i].normal;
+                perpendicular &= fabsf(t[0] * n.x + t[1] * n.y + t[2] * n.z) < 1e-3f;
+                unit &= fabsf(t[0] * t[0] + t[1] * t[1] + t[2] * t[2] - 1.0f) < 1e-3f;
+                moved |= fabsf(t[1] - bind_t[1]) > 0.5f || fabsf(t[2] - bind_t[2]) > 0.5f;
+            }
+            CHECK(perpendicular && unit && moved, "skinned tangents turn with the bend and stay on the surface "
+                  "(perpendicular %d, unit %d, moved %d)", perpendicular, unit, moved);
+            r3_skin_instance_free(&turned);
+            r3_skin_free(&skin2);
+        }
+        free(again.data);
+    }
 
     /* a bind pose that is not identity: frame values equal to the bind must give back the bind mesh */
     const float s15 = 0.25881905f, c15 = 0.96592583f, s10 = 0.17364818f, c10 = 0.98480775f;

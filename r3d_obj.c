@@ -3,7 +3,7 @@
 
 typedef struct { int position, texcoord, normal; } obj_corner; /* texcoord/normal -1 when absent */
 typedef struct { size_t first_corner; int corner_count, material; } obj_face;
-typedef struct { size_t name, file, alpha_file; r3_vec3 diffuse; float opacity; } mtl_entry;
+typedef struct { size_t name, file, alpha_file, normal_file; r3_vec3 diffuse; float opacity; } mtl_entry;
 typedef struct { int position, texcoord, normal, local; } corner_slot;
 
 typedef struct {
@@ -77,6 +77,7 @@ static void parse_mtl(obj_state *s, const char *text, size_t size)
                 current->name = mtl_string(s, value, value_length);
                 current->file = R3I_NONE;
                 current->alpha_file = R3I_NONE;
+                current->normal_file = R3I_NONE;
                 current->diffuse = r3_vec3_make(1.0f, 1.0f, 1.0f);
                 current->opacity = 1.0f;
             }
@@ -87,6 +88,10 @@ static void parse_mtl(obj_state *s, const char *text, size_t size)
         } else if (current && r3i_word_is(word, length, "map_Kd")) {
             texture_path(&c, &value, &value_length);
             if (value_length) current->file = mtl_string(s, value, value_length);
+        } else if (current && (r3i_word_is(word, length, "map_Bump") || r3i_word_is(word, length, "map_bump") ||
+                               r3i_word_is(word, length, "bump") || r3i_word_is(word, length, "norm"))) {
+            texture_path(&c, &value, &value_length); /* "-bm 1 file.png": the file is the last word */
+            if (value_length) current->normal_file = mtl_string(s, value, value_length);
         } else if (current && r3i_word_is(word, length, "map_d")) {
             texture_path(&c, &value, &value_length);
             if (value_length) current->alpha_file = mtl_string(s, value, value_length);
@@ -111,6 +116,10 @@ static int use_material(obj_state *s, const char *name, size_t length)
         if (entry->alpha_file != R3I_NONE) {
             look.alpha_file = s->mtl_strings + entry->alpha_file;
             look.alpha_file_length = strlen(look.alpha_file);
+        }
+        if (entry->normal_file != R3I_NONE) {
+            look.normal_file = s->mtl_strings + entry->normal_file;
+            look.normal_file_length = strlen(look.normal_file);
         }
         float opacity = entry->opacity < 0.0f ? 0.0f : entry->opacity > 1.0f ? 1.0f : entry->opacity;
         if (opacity < 1.0f) { /* d 0.5 -> half see-through */

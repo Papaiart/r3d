@@ -1,8 +1,9 @@
 # R3D
 
 A portable software rasterizer in C99: perspective-correct textured triangles with lightmaps, per-vertex
-lighting (8 directional or point lights), a 16-bit depth buffer, stencil shadow volumes, alpha cut, translucent
-and additive blending, sprites and particle emitters, drawn into an RGB565 buffer the caller owns. The renderer allocates nothing and does no I/O, so it runs from desktop PCs
+lighting (8 directional or point lights) with normal mapping on top, a 16-bit depth buffer, stencil shadow
+volumes, alpha cut, translucent and additive blending, sprites, particle emitters and an immediate-mode UI with
+a built-in font, drawn into an RGB565 buffer the caller owns. The renderer allocates nothing and does no I/O, so it runs from desktop PCs
 to microcontrollers and old consoles ([docs/platforms.md](docs/platforms.md)).
 
 Beside it, optional loaders for **Wavefront OBJ + MTL**, **Quake `.map`** brushes and **IQM** models with
@@ -17,10 +18,13 @@ project can take it as a submodule.
 |---|---|
 | `r3d.h`, `r3d.c` | The renderer (`r3d::r3d`) |
 | `r3d_particles.h`, `r3d_particles.c` | Particle emitters drawn as sprites (part of `r3d::r3d`, allocation-free) |
+| `r3d_ui.h`, `r3d_ui.c`, `r3d_font.h` | Immediate-mode UI and its 5x8 font (part of `r3d::r3d`, allocation-free); `tools/make_font.py` holds the glyph art and writes `r3d_font.h` |
 | `r3d_model.h`, `r3d_model.c`, `r3d_obj.c`, `r3d_map.c`, `r3d_iqm.c` | The loaders and skinning (`r3d::model`); `r3d_model_internal.h` is private to them |
 | `demo.c` | A benchmark scene: a lightmapped floor, two cubes, shadow volumes; prints ms/frame |
 | `tests/test_models.c` | Loader tests, renders and fuzzing; `tests/assets` holds the real exporter files they use |
 | `tests/test_effects.c` | Blending, sprite and particle tests with hand-worked pixel values, and a scene render |
+| `tests/test_lighting.c` | Normal mapping against plain Lambert, tangents, the converters, a brick wall render |
+| `tests/test_ui.c` | Glyph pixels, clipping, every widget by mouse and by keys, menu and font screenshots |
 
 No build system is needed: the files can be dropped into any project. CMake is there for convenience.
 
@@ -73,6 +77,61 @@ All three are zero by default, so existing meshes draw as before. ALPHA and ADD 
 depth, so the frame goes: opaque and alpha-cut meshes, shadows (`r3_apply_shadows`), then the translucent ones,
 ALPHA ones from far to near. Blending rounds against an ordered dither that moves with every translucent draw,
 so faint layers stacked on one another keep their colour in 565 instead of drifting to green.
+
+## Lightmaps
+
+A mesh may carry a lightmap (`r3_mesh.lightmap`, RGB565) addressed by the vertices' second texture coordinates
+(`lightmap_u`, `lightmap_v`): its light is added to the vertex lighting before the texture is multiplied by it.
+Bake it in any tool and hand it over as an `r3_texture`.
+
+## Normal maps
+
+Normal mapping rides on the per-vertex lighting instead of replacing it. Each vertex splits its light into the
+ambient part and the diffuse part and works out where the diffuse light comes from in the surface's own frame;
+each pixel then scales the diffuse part by `n . L / L.z` for its normal - two multiplies and an add. A flat
+normal map gives exactly the unmapped picture, one light (or several of one colour) gives plain Lambert per
+pixel, and meshes without a normal map draw as before, at the same speed.
+
+```c
+static int8_t xyz[64 * 64 * 3];
+static float tangents[MAX_VERTICES * 4];
+r3_normal_map bumps;
+r3_normal_map_from_height(&bumps, xyz, height_pixels, 6, 6, 3.0f); /* or r3_normal_map_from_rgb(...) */
+r3_mesh_build_tangents(&mesh, tangents);
+mesh.normal_map = &bumps;
+mesh.tangents = tangents;
+```
+
+The normal map is read with the texture's coordinates, at its own size. Its y axis points to the top of the
+image (OpenGL / Blender convention); `r3_normal_map_from_rgb(..., green_down = 1)` takes DirectX-style maps.
+Mirrored UVs are handled (`w = -1` in the tangent). The loaders build tangents themselves for every material the
+resolver gives a `normal_map` (OBJ hands it `map_Bump` / `bump` / `norm` as `normal_file`), and IQM instances
+turn them with the bones. A normal-mapped mesh costs about 1.6 times a plain one per pixel.
+
+## UI
+
+`r3d_ui.h` is an immediate-mode UI drawn after the 3D scene: panels, labels, buttons, checkboxes, sliders,
+progress bars, separators and free HUD text, in a built-in 5x8 font at any integer scale. Widgets are called
+every frame and answer at once; nothing is allocated.
+
+```c
+r3_ui ui;
+r3_ui_init(&ui, &ctx, 2);                       /* font scale 2: 12 x 18 pixels per character */
+/* each frame, after drawing the scene: */
+r3_ui_begin(&ui, &input);                       /* mouse position and button, up/down/left/right/activate/back */
+r3_ui_panel_begin(&ui, "Options", 20, 20, 200, 0);
+if (r3_ui_button(&ui, "Resume")) paused = 0;
+r3_ui_checkbox(&ui, "Shadows", &shadows);
+r3_ui_slider(&ui, "Volume", &volume, 0.0f, 1.0f);
+r3_ui_panel_end(&ui);
+r3_ui_text(&ui, 4, 4, r3_rgb565(255, 230, 90), "%d fps", fps);
+r3_ui_end(&ui);
+```
+
+The mouse clicks on release (press and release on the same widget); keys and gamepads move a focus with up and
+down, press with activate and change sliders and checkboxes with left and right. Widgets are known by their
+label; `"Play##2"` shows "Play" but is a different button from `"Play##1"`. Colours, padding and panel
+transparency are in `ui.style`.
 
 ## Sprites and particles
 

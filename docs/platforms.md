@@ -13,7 +13,8 @@ does no I/O, so it compiles almost anywhere. Four things decide whether it is us
    slow: those machines need a fixed-point setup path.
 2. **A 32-bit `int`.** `light_r >> 31` and `y * ctx->width` (76 800 at 320x240) break with a 16-bit `int`,
    which rules out the 8- and 16-bit machines.
-3. **Memory: 5 bytes a pixel** (2 colour, 2 depth, 1 stencil) plus 44 bytes of scratch per vertex.
+3. **Memory: 5 bytes a pixel** (2 colour, 2 depth, 1 stencil) plus 64 bytes of scratch per vertex
+   (`r3_clip_vertex`, which carries the normal-mapping values too).
 
    | Resolution | Memory |
    |---|---|

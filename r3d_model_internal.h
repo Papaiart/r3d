@@ -48,14 +48,17 @@ typedef struct {
     uint8_t alpha_cut, transparency;
     const char *alpha_file; /* not NUL-terminated; NULL when absent */
     size_t alpha_file_length;
+    const char *normal_file; /* likewise */
+    size_t normal_file_length;
 } r3i_look;
 
 r3i_look r3i_default_look(void);
 
 typedef struct {
-    size_t name, texture_file, alpha_file; /* offsets into strings, R3I_NONE when absent */
-    r3i_look look;                          /* alpha_file there is unused once stored */
+    size_t name, texture_file, alpha_file, normal_file; /* offsets into strings, R3I_NONE when absent */
+    r3i_look look;                                       /* its file pointers are unused once stored */
     const r3_texture *texture;
+    const r3_normal_map *normal_map;
 } r3i_material_entry;
 
 typedef struct {

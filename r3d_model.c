@@ -217,15 +217,19 @@ int r3i_material(r3i_builder *b, const char *name, size_t name_length, const cha
     m->name = r3i_string(b, name, name_length);
     m->texture_file = file ? r3i_string(b, file, file_length) : R3I_NONE;
     m->alpha_file = look->alpha_file ? r3i_string(b, look->alpha_file, look->alpha_file_length) : R3I_NONE;
+    m->normal_file = look->normal_file ? r3i_string(b, look->normal_file, look->normal_file_length) : R3I_NONE;
     m->look = *look;
-    m->look.alpha_file = NULL;
+    m->look.alpha_file = m->look.normal_file = NULL;
     m->texture = NULL;
+    m->normal_map = NULL;
     if (b->failed) return -1;
     if (b->params && b->params->resolve_texture) {
         r3_material view;
         view.name = b->strings + m->name;
         view.texture_file = m->texture_file == R3I_NONE ? NULL : b->strings + m->texture_file;
         view.alpha_file = m->alpha_file == R3I_NONE ? NULL : b->strings + m->alpha_file;
+        view.normal_file = m->normal_file == R3I_NONE ? NULL : b->strings + m->normal_file;
+        view.normal_map = NULL;
         view.diffuse = look->diffuse;
         view.texture = NULL;
         view.hidden = look->hidden;
@@ -237,6 +241,7 @@ int r3i_material(r3i_builder *b, const char *name, size_t name_length, const cha
         m->look.blend = view.blend;
         m->look.alpha_cut = view.alpha_cut;
         m->look.transparency = view.transparency;
+        m->normal_map = view.normal_map;
     }
     return (int)b->material_count++;
 }
@@ -310,7 +315,11 @@ int r3i_finish(r3i_builder *b, r3_model *model, const char **strings)
     size_t mesh_material_at = align_up(materials_at + b->material_count * sizeof(r3_material));
     size_t vertices_at = align_up(mesh_material_at + b->mesh_count * sizeof(int));
     size_t indices_at = align_up(vertices_at + b->vertex_count * sizeof(r3_vertex));
-    size_t strings_at = align_up(indices_at + b->index_count * sizeof(uint16_t));
+    size_t tangent_vertices = 0; /* tangents run parallel to all vertices, filled only for normal-mapped meshes */
+    for (size_t i = 0; i < b->mesh_count; i++)
+        if (b->materials[b->meshes[i].material].normal_map) tangent_vertices = b->vertex_count;
+    size_t tangents_at = align_up(indices_at + b->index_count * sizeof(uint16_t));
+    size_t strings_at = align_up(tangents_at + tangent_vertices * 4 * sizeof(float));
     size_t total = strings_at + b->string_size + 1;
 
     unsigned char *block = (unsigned char *)R3D_REALLOC(NULL, total);
@@ -323,6 +332,7 @@ int r3i_finish(r3i_builder *b, r3_model *model, const char **strings)
     int *mesh_material = (int *)(void *)(block + mesh_material_at);
     r3_vertex *vertices = (r3_vertex *)(void *)(block + vertices_at);
     uint16_t *indices = (uint16_t *)(void *)(block + indices_at);
+    float *tangents = (float *)(void *)(block + tangents_at);
     char *pool = (char *)(block + strings_at);
 
     if (b->vertex_count) memcpy(vertices, b->vertices, b->vertex_count * sizeof *vertices);
@@ -341,6 +351,8 @@ int r3i_finish(r3i_builder *b, r3_model *model, const char **strings)
         materials[i].blend = source->look.blend;
         materials[i].alpha_cut = source->look.alpha_cut;
         materials[i].transparency = source->look.transparency;
+        materials[i].normal_file = source->normal_file == R3I_NONE ? NULL : pool + source->normal_file;
+        materials[i].normal_map = source->normal_map;
     }
     int max_vertex_count = 0;
     for (size_t i = 0; i < b->mesh_count; i++) {
@@ -356,6 +368,13 @@ int r3i_finish(r3i_builder *b, r3_model *model, const char **strings)
         mesh->blend = b->materials[source->material].look.blend;
         mesh->alpha_cut = b->materials[source->material].look.alpha_cut;
         mesh->transparency = b->materials[source->material].look.transparency;
+        mesh->normal_map = b->materials[source->material].normal_map;
+        mesh->tangents = NULL;
+        if (mesh->normal_map) {
+            float *own = tangents + source->first_vertex * 4;
+            r3_mesh_build_tangents(mesh, own);
+            mesh->tangents = own;
+        }
         mesh_material[i] = source->material;
         if (mesh->vertex_count > max_vertex_count) max_vertex_count = mesh->vertex_count;
     }

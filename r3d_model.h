@@ -45,6 +45,10 @@ typedef struct {
     r3_blend blend;
     uint8_t alpha_cut;
     uint8_t transparency;
+    /* Normal mapping: the resolver sets normal_map (it may use normal_file, OBJ's map_Bump / bump / norm), and
+       the loader then builds tangents for every mesh of the material. */
+    const char *normal_file;
+    const r3_normal_map *normal_map;
 } r3_material;
 
 /* Called once per material while loading. Return the texture to draw it with (or NULL),
@@ -141,6 +145,7 @@ typedef struct {
     const r3_skin *skin;
     r3_mesh *meshes;     /* same layout as skin->model.meshes, pointing at the skinned vertices */
     r3_vertex *vertices;
+    float *tangents;     /* skinned tangents (4 per vertex) when the skin has normal-mapped meshes, else NULL */
     r3_mat4 *joints;     /* skinning matrix per joint: written by sample, read by apply */
     void *memory;
 } r3_skin_instance;

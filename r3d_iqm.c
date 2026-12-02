@@ -410,19 +410,29 @@ int r3_skin_instance_init(r3_skin_instance *instance, const r3_skin *skin)
     memset(instance, 0, sizeof *instance);
     size_t meshes_size = ((size_t)skin->model.mesh_count * sizeof(r3_mesh) + 15) & ~(size_t)15;
     size_t joints_size = ((size_t)(skin->joint_count ? skin->joint_count : 1) * sizeof(r3_mat4) + 15) & ~(size_t)15;
-    size_t vertices_size = (size_t)skin->model.vertex_count * sizeof(r3_vertex);
-    unsigned char *block = (unsigned char *)R3D_REALLOC(NULL, meshes_size + joints_size + vertices_size + 1);
+    size_t vertices_size = ((size_t)skin->model.vertex_count * sizeof(r3_vertex) + 15) & ~(size_t)15;
+    const float *bind_tangents = NULL; /* the model's tangent array, parallel to all its vertices */
+    const r3_vertex *first = skin->model.mesh_count ? skin->model.meshes[0].vertices : NULL;
+    for (int i = 0; i < skin->model.mesh_count && !bind_tangents; i++)
+        if (skin->model.meshes[i].tangents)
+            bind_tangents = skin->model.meshes[i].tangents - (skin->model.meshes[i].vertices - first) * 4;
+    size_t tangents_size = bind_tangents ? (size_t)skin->model.vertex_count * 4 * sizeof(float) : 0;
+    unsigned char *block = (unsigned char *)R3D_REALLOC(NULL, meshes_size + joints_size + vertices_size + tangents_size + 1);
     if (!block) return 0;
     instance->skin = skin;
     instance->meshes = (r3_mesh *)(void *)block;
     instance->joints = (r3_mat4 *)(void *)(block + meshes_size);
     instance->vertices = (r3_vertex *)(void *)(block + meshes_size + joints_size);
+    instance->tangents = bind_tangents ? (float *)(void *)(block + meshes_size + joints_size + vertices_size) : NULL;
     instance->memory = block;
-    const r3_vertex *bind = skin->model.mesh_count ? skin->model.meshes[0].vertices : NULL;
-    if (vertices_size) memcpy(instance->vertices, bind, vertices_size);
+    const r3_vertex *bind = first;
+    if (skin->model.vertex_count) memcpy(instance->vertices, bind, (size_t)skin->model.vertex_count * sizeof(r3_vertex));
+    if (tangents_size) memcpy(instance->tangents, bind_tangents, tangents_size);
     for (int i = 0; i < skin->model.mesh_count; i++) {
         instance->meshes[i] = skin->model.meshes[i];
         instance->meshes[i].vertices = instance->vertices + (skin->model.meshes[i].vertices - bind);
+        if (skin->model.meshes[i].tangents)
+            instance->meshes[i].tangents = instance->tangents + (skin->model.meshes[i].vertices - bind) * 4;
     }
     for (int j = 0; j < skin->joint_count; j++) instance->joints[j] = r3_mat4_identity();
     return 1;
@@ -474,6 +484,10 @@ void r3_skin_apply(r3_skin_instance *instance)
     const r3_skin *skin = instance->skin;
     if (!skin->joint_count || !skin->model.mesh_count) return;
     const r3_vertex *bind = skin->model.meshes[0].vertices;
+    const float *bind_tangents = NULL;
+    for (int i = 0; i < skin->model.mesh_count && !bind_tangents; i++)
+        if (skin->model.meshes[i].tangents)
+            bind_tangents = skin->model.meshes[i].tangents - (skin->model.meshes[i].vertices - bind) * 4;
     for (int v = 0; v < skin->model.vertex_count; v++) {
         const uint8_t *index = skin->blend_indices + (size_t)v * 4, *weight = skin->blend_weights + (size_t)v * 4;
         float m[12] = { 0 };
@@ -492,5 +506,13 @@ void r3_skin_apply(r3_skin_instance *instance)
         out->normal = r3_vec3_make(m[0] * n.x + m[3] * n.y + m[6] * n.z,
                                    m[1] * n.x + m[4] * n.y + m[7] * n.z,
                                    m[2] * n.x + m[5] * n.y + m[8] * n.z);
+        if (instance->tangents) { /* turn the tangent with the vertex; w (handedness) stays */
+            const float *t = bind_tangents + (size_t)v * 4;
+            float *o = instance->tangents + (size_t)v * 4;
+            o[0] = m[0] * t[0] + m[3] * t[1] + m[6] * t[2];
+            o[1] = m[1] * t[0] + m[4] * t[1] + m[7] * t[2];
+            o[2] = m[2] * t[0] + m[5] * t[1] + m[8] * t[2];
+            o[3] = t[3];
+        }
     }
 }
