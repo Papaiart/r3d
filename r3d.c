@@ -800,8 +800,8 @@ static float polygon_area(const screen_vertex *screen, int count)
     return area;
 }
 
-/* whether a polygon leaves every row of the band alone (raster_triangle's own row rule, on the whole polygon) */
-static int misses_band(const r3_context *ctx, const screen_vertex *screen, int count)
+/* whether a polygon leaves rows begin .. end - 1 alone (raster_triangle's own row rule, on the whole polygon) */
+static int misses_rows(const screen_vertex *screen, int count, int begin, int end)
 {
     float top = screen[0].y, bottom = screen[0].y;
     for (int i = 1; i < count; i++) {
@@ -809,7 +809,7 @@ static int misses_band(const r3_context *ctx, const screen_vertex *screen, int c
         if (screen[i].y > bottom) bottom = screen[i].y;
     }
     if (!(top == top && bottom == bottom)) return 0; /* NaN: let the rasterizer have its say */
-    return ceil_int(bottom - 0.5f) <= ctx->band_begin || ceil_int(top - 0.5f) >= ctx->band_end;
+    return ceil_int(bottom - 0.5f) <= begin || ceil_int(top - 0.5f) >= end;
 }
 
 static void draw_triangle(r3_context *ctx, const r3_clip_vertex *a, const r3_clip_vertex *b, const r3_clip_vertex *c,
@@ -835,7 +835,7 @@ static void draw_triangle(r3_context *ctx, const r3_clip_vertex *a, const r3_cli
 
     screen_vertex screen[MAX_POLYGON_VERTICES];
     for (int i = 0; i < count; i++) project_position(ctx, corners[i], &screen[i]);
-    if (misses_band(ctx, screen, count)) return;
+    if (misses_rows(screen, count, ctx->band_begin, ctx->band_end)) return;
     float area = polygon_area(screen, count);
 
     int stencil_delta = 0;
@@ -941,9 +941,67 @@ static void light_mesh_vertex(const r3_context *ctx, const r3_mesh *mesh, const 
     light_vertex_bumped(ctx, world, normal, tangent, bitangent, target);
 }
 
-void r3_draw_mesh(r3_context *ctx, const r3_mesh *mesh, const r3_mat4 *model)
+/* Positions, outcodes, texture coordinates and, in front of the near plane, the projected position of every
+   vertex; the lighting comes later, for the vertices that need it. */
+static void transform_mesh(const r3_context *ctx, const r3_mesh *mesh, const r3_mat4 *model, r3_clip_vertex *out)
 {
-    if (mesh->vertex_count > ctx->scratch_capacity) return;
+    const r3_texture *texture = mesh->texture ? mesh->texture : &white_texture;
+    const r3_texture *lightmap = mesh->lightmap ? mesh->lightmap : &black_texture;
+    float texture_width = (float)(1 << texture->width_bits), texture_height = (float)(1 << texture->height_bits);
+    float lightmap_width = (float)(1 << lightmap->width_bits), lightmap_height = (float)(1 << lightmap->height_bits);
+    for (int i = 0; i < mesh->vertex_count; i++) {
+        const r3_vertex *source = &mesh->vertices[i];
+        r3_clip_vertex *target = &out[i];
+        to_clip(ctx, transform_point(model, source->position), target);
+        target->u = source->u * texture_width;
+        target->v = source->v * texture_height;
+        target->lightmap_u = source->lightmap_u * lightmap_width;
+        target->lightmap_v = source->lightmap_v * lightmap_height;
+        target->lit = 0;
+        if (!(target->outcode & (1 << PLANE_NEAR))) {
+            screen_vertex s;
+            project_position(ctx, target, &s);
+            target->screen_x = s.x;
+            target->screen_y = s.y;
+            target->inv_w = s.attr[ATTR_INV_W];
+        }
+    }
+}
+
+/* For a triangle that needs no clipping: its corners on screen (as project_position puts them), and whether it
+   draws nothing in rows begin .. end - 1 - off them, or facing away. These are draw_triangle's own tests. */
+static int unclipped_hidden(const r3_clip_vertex *const corner[3], screen_vertex screen[3], int begin, int end)
+{
+    for (int k = 0; k < 3; k++) {
+        screen[k].x = corner[k]->screen_x;
+        screen[k].y = corner[k]->screen_y;
+        screen[k].attr[ATTR_INV_W] = corner[k]->inv_w;
+    }
+    return misses_rows(screen, 3, begin, end) || polygon_area(screen, 3) >= 0.0f;
+}
+
+/* Lights the vertices of every triangle that can draw something in rows begin .. end - 1. */
+static void light_mesh(const r3_context *ctx, const r3_mesh *mesh, const r3_mat4 *model, r3_clip_vertex *vertices,
+                       int begin, int end)
+{
+    const int normal_mapped = mesh->normal_map && mesh->tangents;
+    const uint16_t *indices = mesh->indices;
+    for (int t = 0; t < mesh->triangle_count; t++, indices += 3) {
+        r3_clip_vertex *corner[3] = { &vertices[indices[0]], &vertices[indices[1]], &vertices[indices[2]] };
+        if (corner[0]->outcode & corner[1]->outcode & corner[2]->outcode) continue;
+        screen_vertex screen[3];
+        if (!(corner[0]->outcode | corner[1]->outcode | corner[2]->outcode) &&
+            unclipped_hidden((const r3_clip_vertex *const *)corner, screen, begin, end))
+            continue;
+        for (int k = 0; k < 3; k++)
+            if (!corner[k]->lit) light_mesh_vertex(ctx, mesh, model, normal_mapped, indices[k], corner[k]);
+    }
+}
+
+/* Draws the triangles that reach the context's band. lazy: light the vertices on the way (r3_draw_mesh, whose
+   vertices are its own); otherwise they must be lit already (r3_prepare_mesh). */
+static void raster_mesh(r3_context *ctx, const r3_mesh *mesh, const r3_clip_vertex *vertices, const r3_mat4 *lazy)
+{
     const r3_normal_map *normal_map = mesh->normal_map && mesh->tangents ? mesh->normal_map : NULL;
     raster_state rs = {
         mesh->texture ? mesh->texture : &white_texture,
@@ -963,35 +1021,46 @@ void r3_draw_mesh(r3_context *ctx, const r3_mesh *mesh, const r3_mat4 *model)
         rs.normal_levels = usable_levels(normal_map->width_bits, normal_map->height_bits, normal_map->mip_levels);
         if (rs.normal_levels) level_offsets(rs.normal_offsets, normal_map->width_bits, normal_map->height_bits, rs.normal_levels);
     }
-    float texture_width = (float)(1 << rs.texture->width_bits), texture_height = (float)(1 << rs.texture->height_bits);
-    float lightmap_width = (float)(1 << rs.lightmap->width_bits), lightmap_height = (float)(1 << rs.lightmap->height_bits);
 
-    for (int i = 0; i < mesh->vertex_count; i++) {
-        const r3_vertex *source = &mesh->vertices[i];
-        r3_clip_vertex *target = &ctx->scratch[i];
-        to_clip(ctx, transform_point(model, source->position), target);
-        target->u = source->u * texture_width;
-        target->v = source->v * texture_height;
-        target->lightmap_u = source->lightmap_u * lightmap_width;
-        target->lightmap_v = source->lightmap_v * lightmap_height;
-        target->lit = 0;
-    }
-    /* Lighting is most of a vertex's cost, so it waits for the first drawn triangle that needs the vertex: triangles
-       outside the view, facing away or outside the band never pay for it. A triangle that needs no clipping is
-       culled here with draw_triangle's own tests, on the same projected positions. */
     const uint16_t *indices = mesh->indices;
     for (int t = 0; t < mesh->triangle_count; t++, indices += 3) {
-        r3_clip_vertex *corner[3] = { &ctx->scratch[indices[0]], &ctx->scratch[indices[1]], &ctx->scratch[indices[2]] };
+        const r3_clip_vertex *corner[3] = { &vertices[indices[0]], &vertices[indices[1]], &vertices[indices[2]] };
         if (corner[0]->outcode & corner[1]->outcode & corner[2]->outcode) continue;
-        if (!(corner[0]->outcode | corner[1]->outcode | corner[2]->outcode)) {
-            screen_vertex screen[3];
-            for (int k = 0; k < 3; k++) project_position(ctx, corner[k], &screen[k]);
-            if (misses_band(ctx, screen, 3) || polygon_area(screen, 3) >= 0.0f) continue;
+        int clipped = (corner[0]->outcode | corner[1]->outcode | corner[2]->outcode) != 0;
+        screen_vertex screen[3];
+        if (!clipped && unclipped_hidden(corner, screen, ctx->band_begin, ctx->band_end)) continue;
+        if (lazy)
+            for (int k = 0; k < 3; k++)
+                if (!corner[k]->lit)
+                    light_mesh_vertex(ctx, mesh, lazy, normal_map != NULL, indices[k], (r3_clip_vertex *)corner[k]);
+        if (clipped) {
+            draw_triangle(ctx, corner[0], corner[1], corner[2], &rs);
+        } else { /* what draw_triangle would do, with the projection and the tests already done */
+            for (int k = 0; k < 3; k++) project_attributes(corner[k], &screen[k], rs.attribute_count);
+            raster_triangle(ctx, &screen[0], &screen[1], &screen[2], &rs, 0);
         }
-        for (int k = 0; k < 3; k++)
-            if (!corner[k]->lit) light_mesh_vertex(ctx, mesh, model, normal_map != NULL, indices[k], corner[k]);
-        draw_triangle(ctx, corner[0], corner[1], corner[2], &rs);
     }
+}
+
+void r3_draw_mesh(r3_context *ctx, const r3_mesh *mesh, const r3_mat4 *model)
+{
+    if (mesh->vertex_count > ctx->scratch_capacity) return;
+    if (mesh->blend != R3_BLEND_OPAQUE && mesh->transparency == 255) return; /* invisible: skip the vertices too */
+    transform_mesh(ctx, mesh, model, ctx->scratch);
+    /* Lighting is most of a vertex's cost, so it waits for the first drawn triangle that needs the vertex:
+       triangles outside the view, facing away or outside the band never pay for it. */
+    raster_mesh(ctx, mesh, ctx->scratch, model);
+}
+
+void r3_prepare_mesh(const r3_context *ctx, const r3_mesh *mesh, const r3_mat4 *model, r3_clip_vertex *vertices)
+{
+    transform_mesh(ctx, mesh, model, vertices);
+    light_mesh(ctx, mesh, model, vertices, 0, ctx->height);
+}
+
+void r3_draw_prepared_mesh(r3_context *ctx, const r3_mesh *mesh, const r3_clip_vertex *vertices)
+{
+    raster_mesh(ctx, mesh, vertices, NULL);
 }
 
 static int same_position(r3_vec3 a, r3_vec3 b) { return a.x == b.x && a.y == b.y && a.z == b.z; }

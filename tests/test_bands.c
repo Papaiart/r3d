@@ -6,8 +6,9 @@
  * Tests for r3_set_band, the way to draw one frame on several threads: a scene with everything the renderer does
  * (normal maps, mipmaps, fog, alpha cut, glass, additive meshes, stencil shadows, sprites, particles, a translucent
  * rectangle) drawn whole and drawn band by band, each band through a context of its own, must give the same bytes
- * in the colour and depth buffers. The bands are drawn one after another here, which is what threads do too: each
- * band touches only its own rows.
+ * in the colour and depth buffers - with r3_draw_mesh in every band, and with the meshes prepared once
+ * (r3_prepare_mesh) and drawn from there. The bands are drawn one after another here, which is what threads do too:
+ * each band touches only its own rows, and none writes to the prepared vertices.
  *
  *   test_bands <output folder>
  *
@@ -146,67 +147,100 @@ static r3_mesh mesh_of(r3_vertex *v, const uint16_t *indices, int vertex_count, 
     return m;
 }
 
-/* The whole frame through one context limited to rows begin .. end - 1. prepared: particles from
-   r3_emitter_prepare (done by the caller) rather than r3_emitter_draw. */
-static void draw_frame(r3_clip_vertex *scratch, int begin, int end, int prepared)
+/* The camera, lights and fog every context of the frame gets, limited to rows begin .. end - 1. */
+static void setup(r3_context *ctx, r3_clip_vertex *scratch, int begin, int end)
 {
-    r3_context ctx;
-    r3_init(&ctx, W, H, color, depth, stencil, scratch, GRID_VERTICES * 2);
-    r3_set_band(&ctx, begin, end);
+    r3_init(ctx, W, H, color, depth, stencil, scratch, GRID_VERTICES * 2);
+    r3_set_band(ctx, begin, end);
     r3_mat4 view = r3_mat4_look_at(r3_vec3_make(0.5f, 1.5f, 2.0f), r3_vec3_make(0.0f, -0.5f, -6.0f), r3_vec3_make(0, 1, 0));
-    r3_set_camera(&ctx, &view, 1.1f, 0.1f);
-    ctx.ambient = r3_vec3_make(0.15f, 0.15f, 0.2f);
-    r3_light *lamp = &ctx.lights[ctx.light_count++];
+    r3_set_camera(ctx, &view, 1.1f, 0.1f);
+    ctx->ambient = r3_vec3_make(0.15f, 0.15f, 0.2f);
+    r3_light *lamp = &ctx->lights[ctx->light_count++];
     lamp->type = R3_LIGHT_POINT;
     lamp->position = r3_vec3_make(-1.5f, 1.5f, -4.0f);
     lamp->color = r3_vec3_make(1.2f, 1.0f, 0.8f);
     lamp->range = 12.0f;
-    r3_light *sun = &ctx.lights[ctx.light_count++];
+    r3_light *sun = &ctx->lights[ctx->light_count++];
     sun->type = R3_LIGHT_DIRECTIONAL;
     sun->direction = r3_vec3_normalize(r3_vec3_make(0.3f, -1.0f, -0.4f));
     sun->color = r3_vec3_make(0.2f, 0.25f, 0.35f);
-    r3_set_fog(&ctx, r3_rgb565(40, 46, 60), 6.0f, 18.0f);
-    r3_clear(&ctx, r3_rgb565(40, 46, 60));
+    r3_set_fog(ctx, r3_rgb565(40, 46, 60), 6.0f, 18.0f);
+}
 
-    r3_mat4 identity = r3_mat4_identity();
-    r3_mesh floor_mesh = mesh_of(floor_vertices, floor_indices, GRID_VERTICES, GRID * GRID * 2, &floor_texture,
-                                 R3_BLEND_OPAQUE);
-    floor_mesh.normal_map = &floor_normals;
-    floor_mesh.tangents = floor_tangents;
-    r3_draw_mesh(&ctx, &floor_mesh, &identity);
+/* the meshes of the frame, in drawing order: floor, cube, grate (opaque), then glass and a beam (see-through) */
+enum { FLOOR_ITEM, CUBE_ITEM, GRATE_ITEM, GLASS_ITEM, BEAM_ITEM, ITEM_COUNT };
+static struct {
+    r3_mesh mesh;
+    r3_mat4 matrix;
+    r3_clip_vertex vertices[GRID_VERTICES];
+} items[ITEM_COUNT];
 
-    r3_mesh cube = mesh_of(cube_vertices, cube_indices, 24, 12, &floor_texture, R3_BLEND_OPAQUE);
-    cube.adjacency = cube_adjacency;
+static void build_items(void)
+{
+    items[FLOOR_ITEM].mesh = mesh_of(floor_vertices, floor_indices, GRID_VERTICES, GRID * GRID * 2, &floor_texture,
+                                     R3_BLEND_OPAQUE);
+    items[FLOOR_ITEM].mesh.normal_map = &floor_normals;
+    items[FLOOR_ITEM].mesh.tangents = floor_tangents;
+    items[FLOOR_ITEM].matrix = r3_mat4_identity();
+
+    items[CUBE_ITEM].mesh = mesh_of(cube_vertices, cube_indices, 24, 12, &floor_texture, R3_BLEND_OPAQUE);
+    items[CUBE_ITEM].mesh.adjacency = cube_adjacency;
     r3_mat4 t = r3_mat4_translation(-1.0f, -0.3f, -5.0f), turn = r3_mat4_rotation_y(0.6f);
-    r3_mat4 cube_matrix = r3_mat4_multiply(&t, &turn);
-    r3_draw_mesh(&ctx, &cube, &cube_matrix);
+    items[CUBE_ITEM].matrix = r3_mat4_multiply(&t, &turn);
 
-    r3_mesh grate = mesh_of(quad_vertices, quad_indices, 4, 2, &grate_texture, R3_BLEND_OPAQUE);
-    grate.alpha_cut = 128;
+    items[GRATE_ITEM].mesh = mesh_of(quad_vertices, quad_indices, 4, 2, &grate_texture, R3_BLEND_OPAQUE);
+    items[GRATE_ITEM].mesh.alpha_cut = 128;
     r3_mat4 gt = r3_mat4_translation(2.0f, 0.0f, -7.0f), gs = r3_mat4_scale(1.5f, 1.0f, 1.0f);
-    r3_mat4 grate_matrix = r3_mat4_multiply(&gt, &gs);
-    r3_draw_mesh(&ctx, &grate, &grate_matrix);
+    items[GRATE_ITEM].matrix = r3_mat4_multiply(&gt, &gs);
 
-    r3_draw_shadow_volume(&ctx, &cube, &cube_matrix, lamp, 30.0f);
+    items[GLASS_ITEM].mesh = mesh_of(quad_vertices, quad_indices, 4, 2, &glass_texture, R3_BLEND_ALPHA);
+    r3_mat4 qt = r3_mat4_translation(-0.5f, 0.2f, -3.5f), qr = r3_mat4_rotation_y(-0.4f);
+    items[GLASS_ITEM].matrix = r3_mat4_multiply(&qt, &qr);
+
+    items[BEAM_ITEM].mesh = mesh_of(quad_vertices, quad_indices, 4, 2, &white_texture, R3_BLEND_ADD);
+    items[BEAM_ITEM].mesh.transparency = 180;
+    r3_mat4 bt = r3_mat4_translation(1.0f, 0.5f, -4.5f), bs = r3_mat4_scale(0.3f, 2.0f, 1.0f);
+    items[BEAM_ITEM].matrix = r3_mat4_multiply(&bt, &bs);
+}
+
+/* once per frame, before the bands: every mesh's vertices, transformed and lit for all of them */
+static void prepare_meshes(void)
+{
+    r3_context ctx;
+    setup(&ctx, scratch_a, 0, H);
+    for (int i = 0; i < ITEM_COUNT; i++) r3_prepare_mesh(&ctx, &items[i].mesh, &items[i].matrix, items[i].vertices);
+}
+
+static void draw_item(r3_context *ctx, int i, int prepared)
+{
+    if (prepared) r3_draw_prepared_mesh(ctx, &items[i].mesh, items[i].vertices);
+    else r3_draw_mesh(ctx, &items[i].mesh, &items[i].matrix);
+}
+
+/* The whole frame through one context limited to rows begin .. end - 1. particles_prepared: particles from
+   r3_emitter_prepare (done by the caller) rather than r3_emitter_draw; meshes_prepared: the meshes from
+   prepare_meshes rather than r3_draw_mesh. */
+static void draw_frame(r3_clip_vertex *scratch, int begin, int end, int particles_prepared, int meshes_prepared)
+{
+    r3_context ctx;
+    setup(&ctx, scratch, begin, end);
+    r3_clear(&ctx, r3_rgb565(40, 46, 60));
+    draw_item(&ctx, FLOOR_ITEM, meshes_prepared);
+    draw_item(&ctx, CUBE_ITEM, meshes_prepared);
+    draw_item(&ctx, GRATE_ITEM, meshes_prepared);
+
+    r3_draw_shadow_volume(&ctx, &items[CUBE_ITEM].mesh, &items[CUBE_ITEM].matrix, &ctx.lights[0], 30.0f);
     r3_apply_shadows(&ctx);
 
-    if (prepared) r3_emitter_draw_prepared(&ctx, &smoke);
+    if (particles_prepared) r3_emitter_draw_prepared(&ctx, &smoke);
     else r3_emitter_draw(&ctx, &smoke);
     r3_sprite glows[3] = { { { -2.0f, 0.5f, -6.0f }, 1.5f, 255, 180, 80, 200 },
                            { { 0.0f, 1.0f, -9.0f }, 2.5f, 120, 200, 255, 160 },
                            { { 3.0f, -0.5f, -14.0f }, 3.0f, 255, 255, 255, 255 } };
     r3_draw_sprites(&ctx, glows, 3, &disc, R3_BLEND_ADD, 0);
 
-    r3_mesh glass = mesh_of(quad_vertices, quad_indices, 4, 2, &glass_texture, R3_BLEND_ALPHA);
-    r3_mat4 qt = r3_mat4_translation(-0.5f, 0.2f, -3.5f), qr = r3_mat4_rotation_y(-0.4f);
-    r3_mat4 glass_matrix = r3_mat4_multiply(&qt, &qr);
-    r3_draw_mesh(&ctx, &glass, &glass_matrix);
-    r3_mesh beam = mesh_of(quad_vertices, quad_indices, 4, 2, &white_texture, R3_BLEND_ADD);
-    beam.transparency = 180;
-    r3_mat4 bt = r3_mat4_translation(1.0f, 0.5f, -4.5f), bs = r3_mat4_scale(0.3f, 2.0f, 1.0f);
-    r3_mat4 beam_matrix = r3_mat4_multiply(&bt, &bs);
-    r3_draw_mesh(&ctx, &beam, &beam_matrix);
-
+    draw_item(&ctx, GLASS_ITEM, meshes_prepared);
+    draw_item(&ctx, BEAM_ITEM, meshes_prepared);
     r3_fill_rect(&ctx, 4, 40, 50, 20, r3_rgb565(0, 0, 0), 120);
 }
 
@@ -214,9 +248,7 @@ static void draw_frame(r3_clip_vertex *scratch, int begin, int end, int prepared
 static void prepare_particles(void)
 {
     r3_context ctx;
-    r3_init(&ctx, W, H, color, depth, stencil, scratch_a, GRID_VERTICES * 2);
-    r3_mat4 view = r3_mat4_look_at(r3_vec3_make(0.5f, 1.5f, 2.0f), r3_vec3_make(0.0f, -0.5f, -6.0f), r3_vec3_make(0, 1, 0));
-    r3_set_camera(&ctx, &view, 1.1f, 0.1f);
+    setup(&ctx, scratch_a, 0, H);
     r3_emitter_prepare(&ctx, &smoke);
 }
 
@@ -234,38 +266,51 @@ int main(int argc, char **argv)
 {
     const char *out = argc > 1 ? argv[1] : ".";
     build();
-    r3_mesh floor_mesh = mesh_of(floor_vertices, floor_indices, GRID_VERTICES, GRID * GRID * 2, NULL, R3_BLEND_OPAQUE);
-    r3_mesh_build_tangents(&floor_mesh, floor_tangents);
-    r3_mesh cube = mesh_of(cube_vertices, cube_indices, 24, 12, NULL, R3_BLEND_OPAQUE);
-    r3_mesh_build_adjacency(&cube, cube_adjacency);
+    build_items();
+    r3_mesh_build_tangents(&items[FLOOR_ITEM].mesh, floor_tangents);
+    r3_mesh_build_adjacency(&items[CUBE_ITEM].mesh, cube_adjacency);
 
     /* the frame as one context draws it */
-    draw_frame(scratch_a, 0, H, 0);
+    draw_frame(scratch_a, 0, H, 0, 0);
     memcpy(whole_color, color, sizeof color);
     memcpy(whole_depth, depth, sizeof depth);
     int spread = 0;
     for (int i = 1; i < W * H; i++) spread += color[i] != color[0];
     CHECK(spread > W * H / 3, "the scene fills the frame (%d pixels differ from the corner)", spread);
 
-    /* bands of every odd size, in order and backwards, with two contexts taking turns; particles prepared once */
+    /* bands of every odd size, in order and backwards, with two contexts taking turns; particles prepared once;
+       the meshes drawn by every band, then prepared once and drawn from there */
     static const int cuts[][6] = { { 0, 1, 8, 9, 37, H }, { 0, 13, 26, 39, 52, H }, { 0, 30, 31, 32, 33, H } };
-    for (int c = 0; c < 3; c++) {
-        memset(color, 0xAB, sizeof color);
-        memset(depth, 0xCD, sizeof depth);
-        memset(stencil, 0x5A, sizeof stencil);
-        prepare_particles();
-        for (int b = 4; b >= 0; b--) draw_frame(b & 1 ? scratch_a : scratch_b, cuts[c][b], cuts[c][b + 1], 1);
-        char what[64];
-        snprintf(what, sizeof what, "bands %d %d %d %d %d", cuts[c][1], cuts[c][2], cuts[c][3], cuts[c][4], cuts[c][5]);
-        compare(what);
-    }
+    for (int prepared = 0; prepared < 2; prepared++)
+        for (int c = 0; c < 3; c++) {
+            memset(color, 0xAB, sizeof color);
+            memset(depth, 0xCD, sizeof depth);
+            memset(stencil, 0x5A, sizeof stencil);
+            prepare_particles();
+            if (prepared) prepare_meshes();
+            for (int b = 4; b >= 0; b--) draw_frame(b & 1 ? scratch_a : scratch_b, cuts[c][b], cuts[c][b + 1], 1, prepared);
+            char what[96];
+            snprintf(what, sizeof what, "%s, bands %d %d %d %d %d", prepared ? "prepared meshes" : "r3_draw_mesh",
+                     cuts[c][1], cuts[c][2], cuts[c][3], cuts[c][4], cuts[c][5]);
+            compare(what);
+        }
+
+    /* the whole frame from prepared meshes, and drawing leaves the prepared vertices as they were */
+    prepare_meshes();
+    static r3_clip_vertex before[ITEM_COUNT][GRID_VERTICES];
+    for (int i = 0; i < ITEM_COUNT; i++) memcpy(before[i], items[i].vertices, sizeof before[i]);
+    draw_frame(scratch_a, 0, H, 1, 1);
+    compare("prepared meshes, one band");
+    int written = 0;
+    for (int i = 0; i < ITEM_COUNT; i++) written += memcmp(before[i], items[i].vertices, sizeof before[i]) != 0;
+    CHECK(written == 0, "drawing wrote to the prepared vertices of %d meshes", written);
 
     /* a band writes its own rows and nothing else: on threads, a write outside would race with the next band */
     memset(color, 0xAB, sizeof color);
     memset(depth, 0xCD, sizeof depth);
     memset(stencil, 0x5A, sizeof stencil);
     prepare_particles();
-    draw_frame(scratch_a, 21, 38, 1);
+    draw_frame(scratch_a, 21, 38, 1, 0);
     int outside = 0, inside = 0;
     for (int y = 0; y < H; y++)
         for (int x = 0; x < W; x++) {
@@ -279,7 +324,7 @@ int main(int argc, char **argv)
     /* an empty band draws nothing, and set_band keeps to the frame */
     memcpy(color, whole_color, sizeof color);
     memcpy(depth, whole_depth, sizeof depth);
-    draw_frame(scratch_a, 20, 20, 0);
+    draw_frame(scratch_a, 20, 20, 0, 0);
     compare("an empty band");
     r3_context clamp;
     r3_init(&clamp, W, H, color, depth, stencil, scratch_a, GRID_VERTICES * 2);

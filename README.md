@@ -155,20 +155,25 @@ the benchmark scene with fog over most of the floor a frame takes about 17 perce
 
 ## Several threads
 
-R3D starts no threads itself, but a frame can be split between threads in bands of rows. Each thread gets a context
-of its own over the same buffers, with its own scratch (the vertices of the mesh being drawn go there), and draws
-the whole frame into its band:
+R3D starts no threads itself, but a frame can be split between threads. The vertex work is shared out first:
+`r3_prepare_mesh` transforms and lights a mesh's vertices once, into an array the caller gives it, and any thread
+can prepare any mesh. Then every thread draws the whole frame into a band of rows, through a context of its own
+over the same buffers (with its own scratch, which shadow volumes use), reading the prepared vertices:
 
 ```c
 /* once per frame, on one thread: camera, lights and fog in ctx; particles sorted */
 r3_emitter_prepare(&ctx, &fire);
+
+/* the threads share these out (any order, any thread), then wait for each other */
+r3_prepare_mesh(&ctx, &level, &identity, level_vertices);
 
 /* on thread i of n */
 r3_context band = ctx;                           /* same buffers, camera, lights and fog */
 band.scratch = my_scratch[i];
 r3_set_band(&band, height * i / n, height * (i + 1) / n);
 r3_clear(&band, sky);                            /* clears only the band's rows */
-r3_draw_mesh(&band, &level, &identity);          /* ...the whole frame, as for one thread */
+r3_draw_prepared_mesh(&band, &level, level_vertices);   /* only reads the vertices */
+r3_draw_shadow_volume(&band, &crate, &crate_matrix, &band.lights[0], 40.0f);
 r3_apply_shadows(&band);
 r3_emitter_draw_prepared(&band, &fire);          /* reads the particles, does not sort them */
 
@@ -177,10 +182,11 @@ ctx.blend_phase = band.blend_phase;              /* every band ends on the same 
 ```
 
 Every pixel is worked out the same way whichever band it is in, so the threads together give byte for byte the
-picture of one thread; `tests/test_bands.c` checks it on a scene with every feature. Every band transforms all
-vertices again, but only lights those of triangles that reach it and face the camera, so the gain grows with the
-resolution: in the Windows demo (16 threads, 8 cores) a frame takes 2.3 times less at 320 x 180 and 5.6 times less
-at 1920 x 1080. The demo's `main.c` has the whole thing with Win32 threads in about fifty lines.
+picture of one thread; `tests/test_bands.c` checks it on a scene with every feature, with meshes drawn by every
+band and prepared once. (`r3_draw_mesh` works in bands too, but then every band transforms all vertices again.)
+In the Windows demo (16 threads, 8 cores) a frame takes 3.3 times less at 320 x 180 and 5.4 times less at
+1920 x 1080 than on one thread. Meshes are shared out whole, so the biggest one sets how short the vertex phase can
+get. The demo's `main.c` has the whole thing with Win32 threads.
 
 ## Normal maps
 

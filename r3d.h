@@ -94,6 +94,7 @@ typedef struct {
     float diffuse_r, diffuse_g, diffuse_b, slope_u, slope_v; /* normal-mapped meshes only */
     uint8_t outcode;
     uint8_t lit; /* r3_draw_mesh lights a vertex when the first triangle that is drawn needs it */
+    float screen_x, screen_y, inv_w; /* projected once per vertex, when it is in front of the near plane */
 } r3_clip_vertex;
 
 typedef struct {
@@ -148,8 +149,9 @@ void r3_set_fog(r3_context *ctx, uint16_t color, float start, float end);
  * r3_fill_rect - to the rows y_begin .. y_end - 1. For drawing one frame on several threads: give each thread its
  * own context (r3_init with the same colour, depth and stencil buffers but its own scratch), set the same camera,
  * lights and fog, give each a band of its own, and let each draw the whole frame. Every pixel comes out exactly as
- * one context drawing alone would make it. Each band transforms the vertices again, but lights only those of
- * triangles that reach it. Particles: r3_emitter_prepare once, then r3_emitter_draw_prepared from every thread.
+ * one context drawing alone would make it. With r3_draw_mesh each band transforms the vertices again (lighting
+ * only those of triangles that reach it); r3_prepare_mesh does that once for all bands. Particles:
+ * r3_emitter_prepare once, then r3_emitter_draw_prepared from every thread.
  */
 void r3_set_band(r3_context *ctx, int y_begin, int y_end);
 
@@ -186,6 +188,15 @@ void r3_texture_build_mips(r3_texture *texture, uint16_t *texels, uint8_t *alpha
    r3_mip_chain_size. Each level averages 2 x 2 normals and normalizes the result; sets map->mip_levels. */
 void r3_normal_map_build_mips(r3_normal_map *map, int8_t *xyz);
 void r3_draw_mesh(r3_context *ctx, const r3_mesh *mesh, const r3_mat4 *model);
+/*
+ * r3_draw_mesh in two steps, so that bands on several threads (see r3_set_band) share the vertex work instead of
+ * each doing all of it: prepare transforms and lights the vertices once into vertices (mesh->vertex_count of them,
+ * the caller's), lighting those of every triangle that faces the camera anywhere on screen; draw_prepared only
+ * reads them, so any number of bands can draw from them at once. Prepare after the camera and lights are set, as
+ * the draw would; meshes can be prepared on different threads. The pixels are those of r3_draw_mesh.
+ */
+void r3_prepare_mesh(const r3_context *ctx, const r3_mesh *mesh, const r3_mat4 *model, r3_clip_vertex *vertices);
+void r3_draw_prepared_mesh(r3_context *ctx, const r3_mesh *mesh, const r3_clip_vertex *vertices);
 void r3_draw_shadow_volume(r3_context *ctx, const r3_mesh *mesh, const r3_mat4 *model, const r3_light *light, float extrusion);
 void r3_apply_shadows(r3_context *ctx);
 

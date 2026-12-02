@@ -9,7 +9,8 @@
  *   - alpha-cut grate and alpha-blended glass
  *   - mipmaps on every texture, normal map and the particles, so distant surfaces do not shimmer
  *   - distance fog, per pixel, that the fire and sparks fade out of instead of lighting it up
- *   - every core drawing: the frame is split into bands of rows, one thread each, with the same pixels as one
+ *   - every core drawing: the threads share the vertex work of the frame, then each draws a band of rows, with
+ *     the same pixels as one thread
  *   - up to 8 dynamic lights: the fire, an orbiting blue lamp, a moonlight and your own lantern
  *   - the immediate-mode UI with mouse and keyboard
  *   - the internal resolution can be switched live from 320x180 up to 1920x1080
@@ -402,16 +403,6 @@ static void tour_camera(float t)
 
 static int triangles_drawn;
 
-static void draw(r3_context *c, const r3_mesh *m, const r3_mat4 *model)
-{
-    if (settings.normal_maps) {
-        r3_draw_mesh(c, m, model);
-    } else {
-        r3_mesh flat = *m;
-        flat.normal_map = NULL;
-        r3_draw_mesh(c, &flat, model);
-    }
-}
 
 /* Mipmaps off means 0 levels: the renderer then reads the base level everywhere, as without mipmaps. */
 static void apply_mipmaps(int on)
@@ -430,6 +421,36 @@ static struct {
     int fire_index;
     uint16_t clear_color;
 } frame;
+
+/* The meshes of a frame in drawing order (opaque first), each with room for its prepared vertices: the threads
+   prepare them (r3_prepare_mesh) between them, then every band draws them from there. */
+#define MAX_ITEMS 64
+static struct item {
+    r3_mesh mesh; /* normal map taken off when they are switched off */
+    r3_mat4 matrix;
+    r3_clip_vertex *vertices;
+} items[MAX_ITEMS];
+static int item_count, opaque_count, item_order[MAX_ITEMS]; /* order: biggest first, for the geometry phase */
+static r3_clip_vertex *item_vertices; /* room for every mesh of the scene at once */
+
+static void add_item(const r3_mesh *m, const r3_mat4 *matrix, int *used)
+{
+    if (item_count == MAX_ITEMS) return;
+    struct item *it = &items[item_count++];
+    it->mesh = *m;
+    if (!settings.normal_maps) it->mesh.normal_map = NULL;
+    it->matrix = *matrix;
+    it->vertices = item_vertices + *used;
+    *used += m->vertex_count;
+}
+
+static void allocate_items(void)
+{
+    int total = crate.mesh.vertex_count + floater.mesh.vertex_count;
+    for (int i = 0; i < level.model.mesh_count; i++) total += level.model.meshes[i].vertex_count;
+    for (int i = 0; i < suzanne.mesh_count; i++) total += suzanne.meshes[i].vertex_count;
+    item_vertices = (r3_clip_vertex *)malloc((size_t)total * sizeof *item_vertices);
+}
 
 /* Once per frame, on the main thread: the camera, the lights and the fog into ctx, the moving objects' matrices,
    and the particles sorted and turned into sprites. */
@@ -506,27 +527,57 @@ static void prepare_frame(float t)
         r3_emitter_prepare(&ctx, &smoke);
     }
 
+    /* the draw list: the level's opaque meshes, Suzanne, the crate, the floating cube, then the see-through ones */
     const r3_model *world = &level.model;
-    triangles_drawn = crate.mesh.triangle_count + floater.mesh.triangle_count;
-    for (int i = 0; i < suzanne.mesh_count; i++) triangles_drawn += suzanne.meshes[i].triangle_count;
+    r3_mat4 identity = r3_mat4_identity();
+    int used = 0;
+    item_count = 0;
     for (int i = 0; i < world->mesh_count; i++)
-        if (world->meshes[i].blend == R3_BLEND_OPAQUE || settings.translucency) triangles_drawn += world->meshes[i].triangle_count;
+        if (world->meshes[i].blend == R3_BLEND_OPAQUE) add_item(&world->meshes[i], &identity, &used);
+    for (int i = 0; i < suzanne.mesh_count; i++) add_item(&suzanne.meshes[i], &frame.suzanne_matrix, &used);
+    add_item(&crate.mesh, &crate_matrix, &used);
+    add_item(&floater.mesh, &frame.floater_matrix, &used);
+    opaque_count = item_count;
+    if (settings.translucency)
+        for (int i = 0; i < world->mesh_count; i++)
+            if (world->meshes[i].blend != R3_BLEND_OPAQUE) {
+                add_item(&world->meshes[i], &identity, &used);
+                items[item_count - 1].mesh.normal_map = world->meshes[i].normal_map; /* drawn as they are */
+            }
+    triangles_drawn = 0;
+    for (int i = 0; i < item_count; i++) {
+        triangles_drawn += items[i].mesh.triangle_count;
+        int j = i; /* insertion by size, biggest first */
+        while (j > 0 && items[item_order[j - 1]].mesh.vertex_count < items[i].mesh.vertex_count) {
+            item_order[j] = item_order[j - 1];
+            j--;
+        }
+        item_order[j] = i;
+    }
     if (settings.particles) triangles_drawn += 2 * (fire.count + sparks.count + smoke.count);
 }
 
-/* The whole frame, through a context that may be limited to a band of rows; run by every thread. */
+/* The vertex work of the frame, shared: every thread takes the next mesh until none is left. */
+static volatile LONG next_item;
+
+static void prepare_items(void)
+{
+    for (;;) {
+        LONG k = InterlockedIncrement(&next_item) - 1;
+        if (k >= item_count) return;
+        struct item *it = &items[item_order[k]];
+        r3_prepare_mesh(&ctx, &it->mesh, &it->matrix, it->vertices);
+    }
+}
+
+/* The whole frame, through a context that may be limited to a band of rows; run by every thread once the meshes
+   are prepared. */
 static void draw_frame(r3_context *c)
 {
     r3_clear(c, frame.clear_color);
 
     /* 1. everything opaque */
-    r3_mat4 identity = r3_mat4_identity();
-    const r3_model *world = &level.model;
-    for (int i = 0; i < world->mesh_count; i++)
-        if (world->meshes[i].blend == R3_BLEND_OPAQUE) draw(c, &world->meshes[i], &identity);
-    for (int i = 0; i < suzanne.mesh_count; i++) draw(c, &suzanne.meshes[i], &frame.suzanne_matrix);
-    draw(c, &crate.mesh, &crate_matrix);
-    draw(c, &floater.mesh, &frame.floater_matrix);
+    for (int i = 0; i < opaque_count; i++) r3_draw_prepared_mesh(c, &items[i].mesh, items[i].vertices);
 
     /* 2. stencil shadows from the fire */
     if (settings.shadows && frame.fire_index >= 0) {
@@ -541,13 +592,11 @@ static void draw_frame(r3_context *c)
         r3_emitter_draw_prepared(c, &sparks);
         r3_emitter_draw_prepared(c, &smoke);
     }
-    if (settings.translucency)
-        for (int i = 0; i < world->mesh_count; i++)
-            if (world->meshes[i].blend != R3_BLEND_OPAQUE) r3_draw_mesh(c, &world->meshes[i], &identity);
+    for (int i = opaque_count; i < item_count; i++) r3_draw_prepared_mesh(c, &items[i].mesh, items[i].vertices);
 }
 
 /* ------------------------------------------------------------------------------------------------------------ */
-/* threads: one band of rows each, the main thread drawing the first                                           */
+/* threads: the vertex work shared, then one band of rows each, the main thread drawing the first             */
 /* ------------------------------------------------------------------------------------------------------------ */
 
 #define MAX_WORKERS 31
@@ -559,12 +608,23 @@ static struct worker {
 } workers[MAX_WORKERS];
 static int worker_count; /* threads besides the main one */
 static char threads_label[32];
+static volatile LONG preparing; /* threads still in the geometry phase */
+static HANDLE prepared;         /* set when the last one is through */
+
+/* the geometry phase, then wait for everyone's meshes before drawing from them */
+static void prepare_items_together(void)
+{
+    prepare_items();
+    if (InterlockedDecrement(&preparing) == 0) SetEvent(prepared);
+    else WaitForSingleObject(prepared, INFINITE);
+}
 
 static DWORD WINAPI worker_main(LPVOID argument)
 {
     struct worker *w = (struct worker *)argument;
     for (;;) {
         WaitForSingleObject(w->start, INFINITE);
+        prepare_items_together();
         draw_frame(&w->ctx);
         SetEvent(w->done);
     }
@@ -576,6 +636,8 @@ static void start_workers(void)
     SYSTEM_INFO info;
     GetSystemInfo(&info);
     int cores = (int)info.dwNumberOfProcessors;
+    allocate_items();
+    prepared = CreateEventA(NULL, TRUE, FALSE, NULL);
     worker_count = cores - 1 < 0 ? 0 : cores - 1 > MAX_WORKERS ? MAX_WORKERS : cores - 1;
     for (int i = 0; i < worker_count; i++) {
         struct worker *w = &workers[i];
@@ -588,12 +650,15 @@ static void start_workers(void)
     snprintf(threads_label, sizeof threads_label, "Threads (%d)", worker_count + 1);
 }
 
-/* A frame: prepared once, then drawn by every thread in its band. Each band draws through a copy of ctx; they all
+/* A frame: set up once, its vertices prepared by all threads together, then drawn by every thread in its band. Each band draws through a copy of ctx; they all
    end with the same blend phase, which goes back into ctx so the dithering moves on between frames. */
 static void render_scene(float t)
 {
     prepare_frame(t);
     int bands = settings.threads ? worker_count + 1 : 1;
+    next_item = 0;
+    preparing = bands;
+    ResetEvent(prepared);
     HANDLE done[MAX_WORKERS];
     for (int i = 0; i < bands - 1; i++) {
         struct worker *w = &workers[i];
@@ -605,6 +670,7 @@ static void render_scene(float t)
     }
     r3_context mine = ctx;
     r3_set_band(&mine, 0, height / bands);
+    prepare_items_together();
     draw_frame(&mine);
     if (bands > 1) WaitForMultipleObjects((DWORD)(bands - 1), done, TRUE, INFINITE);
     ctx.blend_phase = mine.blend_phase;

@@ -18,8 +18,8 @@ What it shows:
 - dynamic lights: the fire, an orbiting blue lamp, moonlight and a lantern that follows the camera
 - the immediate-mode UI, usable with the mouse or the keyboard
 - the internal resolution, switchable while the demo runs, from 320x180 up to 1920x1080
-- every core drawing: each thread draws the frame into a band of rows, with the same pixels as one thread
-  (5.6 times faster at 1920x1080 on 8 cores / 16 threads)
+- every core drawing: the threads share the vertex work of the frame, then each draws a band of rows, with the
+  same pixels as one thread (3.3 times faster at 320x180, 5.4 times at 1920x1080 on 8 cores / 16 threads)
 
 The RGB565 colour buffer goes straight to the window through GDI (`StretchDIBits` with `BI_BITFIELDS`), with no
 conversion pass.
