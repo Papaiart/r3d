@@ -9,6 +9,7 @@
  *   - alpha-cut grate and alpha-blended glass
  *   - mipmaps on every texture, normal map and the particles, so distant surfaces do not shimmer
  *   - distance fog, per pixel, that the fire and sparks fade out of instead of lighting it up
+ *   - every core drawing: the frame is split into bands of rows, one thread each, with the same pixels as one
  *   - up to 8 dynamic lights: the fire, an orbiting blue lamp, a moonlight and your own lantern
  *   - the immediate-mode UI with mouse and keyboard
  *   - the internal resolution can be switched live from 320x180 up to 1920x1080
@@ -16,7 +17,7 @@
  * The RGB565 colour buffer goes to the window as it is: GDI takes 565 directly with BI_BITFIELDS.
  *
  * Controls: F1 panel on/off, right mouse + WASD/QE to fly (Shift = faster), 1-6 resolution, N normal maps,
- * M mipmaps, F fog, H shadows, P particles, L lantern, T camera tour, F12 screenshot, Esc quit.
+ * M mipmaps, F fog, J threads, H shadows, P particles, L lantern, T camera tour, F12 screenshot, Esc quit.
  */
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
@@ -340,8 +341,9 @@ static const int resolutions[][2] = { { 320, 180 }, { 480, 270 }, { 640, 360 }, 
 static struct {
     int resolution;
     int show_panel, tour, normal_maps, shadows, particles, translucency, animate, lantern, moonlight, mipmaps, fog;
+    int threads;
     float ambient, shadow_darkness, fov_degrees, time_scale, fog_distance;
-} settings = { 2, 1, 1, 1, 1, 1, 1, 1, 0, 1, 1, 1, 0.13f, 0.5f, 65.0f, 1.0f, 26.0f };
+} settings = { 2, 1, 1, 1, 1, 1, 1, 1, 0, 1, 1, 1, 1, 0.13f, 0.5f, 65.0f, 1.0f, 26.0f };
 
 static struct { r3_vec3 eye; float yaw, pitch; } camera;
 
@@ -400,16 +402,15 @@ static void tour_camera(float t)
 
 static int triangles_drawn;
 
-static void draw(const r3_mesh *m, const r3_mat4 *model)
+static void draw(r3_context *c, const r3_mesh *m, const r3_mat4 *model)
 {
     if (settings.normal_maps) {
-        r3_draw_mesh(&ctx, m, model);
+        r3_draw_mesh(c, m, model);
     } else {
         r3_mesh flat = *m;
         flat.normal_map = NULL;
-        r3_draw_mesh(&ctx, &flat, model);
+        r3_draw_mesh(c, &flat, model);
     }
-    triangles_drawn += m->triangle_count;
 }
 
 /* Mipmaps off means 0 levels: the renderer then reads the base level everywhere, as without mipmaps. */
@@ -423,10 +424,18 @@ static void apply_mipmaps(int on)
     disc.mip_levels = on ? disc_levels : 0;
 }
 
-static void render_scene(float t)
+/* What prepare_frame works out for draw_frame: the same for every band. */
+static struct {
+    r3_mat4 suzanne_matrix, floater_matrix;
+    int fire_index;
+    uint16_t clear_color;
+} frame;
+
+/* Once per frame, on the main thread: the camera, the lights and the fog into ctx, the moving objects' matrices,
+   and the particles sorted and turned into sprites. */
+static void prepare_frame(float t)
 {
     apply_mipmaps(settings.mipmaps);
-    triangles_drawn = 0;
     r3_vec3 f = camera_forward();
     r3_vec3 target = r3_vec3_make(camera.eye.x + f.x, camera.eye.y + f.y, camera.eye.z + f.z);
     r3_mat4 view = r3_mat4_look_at(camera.eye, target, r3_vec3_make(0, 1, 0));
@@ -443,10 +452,10 @@ static void render_scene(float t)
         l->direction = r3_vec3_normalize(r3_vec3_make(0.4f, -1.0f, -0.5f));
         l->color = r3_vec3_make(0.22f, 0.24f, 0.32f);
     }
-    int fire_index = -1;
+    frame.fire_index = -1;
     if (have_fire_light) {
         float flicker = settings.animate ? 0.85f + 0.09f * sinf(t * 23.0f) + 0.06f * sinf(t * 37.0f + 1.3f) : 1.0f;
-        fire_index = ctx.light_count;
+        frame.fire_index = ctx.light_count;
         r3_light *l = &ctx.lights[ctx.light_count++];
         *l = fire_light;
         l->color = r3_vec3_make(fire_light.color.x * flicker, fire_light.color.y * flicker, fire_light.color.z * flicker);
@@ -472,22 +481,14 @@ static void render_scene(float t)
     const uint16_t haze = r3_rgb565(26, 30, 44);
     if (settings.fog) r3_set_fog(&ctx, haze, settings.fog_distance * 0.25f, settings.fog_distance);
     else r3_set_fog(&ctx, 0, 0.0f, 0.0f);
-    r3_clear(&ctx, settings.fog ? haze : r3_rgb565(10, 12, 20));
-
-    /* 1. everything opaque */
-    r3_mat4 identity = r3_mat4_identity();
-    const r3_model *world = &level.model;
-    for (int i = 0; i < world->mesh_count; i++)
-        if (world->meshes[i].blend == R3_BLEND_OPAQUE) draw(&world->meshes[i], &identity);
+    frame.clear_color = settings.fog ? haze : r3_rgb565(10, 12, 20);
 
     float spin = settings.animate ? t * 0.5f : 0.0f;
     r3_mat4 st = r3_mat4_translation(suzanne_at.x, suzanne_at.y, suzanne_at.z);
     r3_mat4 ss = r3_mat4_scale(suzanne_scale, suzanne_scale, suzanne_scale);
     r3_mat4 sr = r3_mat4_rotation_y(sinf(spin) * 0.9f);
-    r3_mat4 srs = r3_mat4_multiply(&sr, &ss), suzanne_matrix = r3_mat4_multiply(&st, &srs);
-    for (int i = 0; i < suzanne.mesh_count; i++) draw(&suzanne.meshes[i], &suzanne_matrix);
-
-    draw(&crate.mesh, &crate_matrix);
+    r3_mat4 srs = r3_mat4_multiply(&sr, &ss);
+    frame.suzanne_matrix = r3_mat4_multiply(&st, &srs);
 
     /* the floating cube: bobs and tumbles next to the fire, just below the flame's light, so its long shadow
        sweeps over the floor */
@@ -495,29 +496,118 @@ static void render_scene(float t)
     r3_mat4 ft = r3_mat4_translation(fire_at.x + 2.3f + 0.4f * sinf(bob * 0.4f), 0.85f + 0.2f * sinf(bob * 1.1f),
                                      fire_at.z - 0.4f + 0.5f * cosf(bob * 0.4f));
     r3_mat4 fry = r3_mat4_rotation_y(bob * 0.7f), frx = r3_mat4_rotation_x(bob * 0.45f), fs = r3_mat4_scale(0.7f, 0.7f, 0.7f);
-    r3_mat4 fr = r3_mat4_multiply(&fry, &frx), frs = r3_mat4_multiply(&fr, &fs), floater_matrix = r3_mat4_multiply(&ft, &frs);
-    draw(&floater.mesh, &floater_matrix);
+    r3_mat4 fr = r3_mat4_multiply(&fry, &frx), frs = r3_mat4_multiply(&fr, &fs);
+    frame.floater_matrix = r3_mat4_multiply(&ft, &frs);
+
+    /* particles: sorted once here, only read by the bands */
+    if (settings.particles) {
+        r3_emitter_prepare(&ctx, &fire);
+        r3_emitter_prepare(&ctx, &sparks);
+        r3_emitter_prepare(&ctx, &smoke);
+    }
+
+    const r3_model *world = &level.model;
+    triangles_drawn = crate.mesh.triangle_count + floater.mesh.triangle_count;
+    for (int i = 0; i < suzanne.mesh_count; i++) triangles_drawn += suzanne.meshes[i].triangle_count;
+    for (int i = 0; i < world->mesh_count; i++)
+        if (world->meshes[i].blend == R3_BLEND_OPAQUE || settings.translucency) triangles_drawn += world->meshes[i].triangle_count;
+    if (settings.particles) triangles_drawn += 2 * (fire.count + sparks.count + smoke.count);
+}
+
+/* The whole frame, through a context that may be limited to a band of rows; run by every thread. */
+static void draw_frame(r3_context *c)
+{
+    r3_clear(c, frame.clear_color);
+
+    /* 1. everything opaque */
+    r3_mat4 identity = r3_mat4_identity();
+    const r3_model *world = &level.model;
+    for (int i = 0; i < world->mesh_count; i++)
+        if (world->meshes[i].blend == R3_BLEND_OPAQUE) draw(c, &world->meshes[i], &identity);
+    for (int i = 0; i < suzanne.mesh_count; i++) draw(c, &suzanne.meshes[i], &frame.suzanne_matrix);
+    draw(c, &crate.mesh, &crate_matrix);
+    draw(c, &floater.mesh, &frame.floater_matrix);
 
     /* 2. stencil shadows from the fire */
-    if (settings.shadows && fire_index >= 0) {
-        r3_draw_shadow_volume(&ctx, &crate.mesh, &crate_matrix, &ctx.lights[fire_index], 40.0f);
-        r3_draw_shadow_volume(&ctx, &floater.mesh, &floater_matrix, &ctx.lights[fire_index], 40.0f);
-        r3_apply_shadows(&ctx);
+    if (settings.shadows && frame.fire_index >= 0) {
+        r3_draw_shadow_volume(c, &crate.mesh, &crate_matrix, &c->lights[frame.fire_index], 40.0f);
+        r3_draw_shadow_volume(c, &floater.mesh, &frame.floater_matrix, &c->lights[frame.fire_index], 40.0f);
+        r3_apply_shadows(c);
     }
 
     /* 3. everything see-through */
     if (settings.particles) {
-        r3_emitter_draw(&ctx, &fire);
-        r3_emitter_draw(&ctx, &sparks);
-        r3_emitter_draw(&ctx, &smoke);
-        triangles_drawn += 2 * (fire.count + sparks.count + smoke.count);
+        r3_emitter_draw_prepared(c, &fire);
+        r3_emitter_draw_prepared(c, &sparks);
+        r3_emitter_draw_prepared(c, &smoke);
     }
     if (settings.translucency)
         for (int i = 0; i < world->mesh_count; i++)
-            if (world->meshes[i].blend != R3_BLEND_OPAQUE) {
-                r3_draw_mesh(&ctx, &world->meshes[i], &identity);
-                triangles_drawn += world->meshes[i].triangle_count;
-            }
+            if (world->meshes[i].blend != R3_BLEND_OPAQUE) r3_draw_mesh(c, &world->meshes[i], &identity);
+}
+
+/* ------------------------------------------------------------------------------------------------------------ */
+/* threads: one band of rows each, the main thread drawing the first                                           */
+/* ------------------------------------------------------------------------------------------------------------ */
+
+#define MAX_WORKERS 31
+
+static struct worker {
+    HANDLE thread, start, done;
+    r3_context ctx;
+    r3_clip_vertex *scratch; /* r3_draw_mesh writes its vertices here: every thread needs its own */
+} workers[MAX_WORKERS];
+static int worker_count; /* threads besides the main one */
+static char threads_label[32];
+
+static DWORD WINAPI worker_main(LPVOID argument)
+{
+    struct worker *w = (struct worker *)argument;
+    for (;;) {
+        WaitForSingleObject(w->start, INFINITE);
+        draw_frame(&w->ctx);
+        SetEvent(w->done);
+    }
+}
+
+/* one thread per core, the main thread included */
+static void start_workers(void)
+{
+    SYSTEM_INFO info;
+    GetSystemInfo(&info);
+    int cores = (int)info.dwNumberOfProcessors;
+    worker_count = cores - 1 < 0 ? 0 : cores - 1 > MAX_WORKERS ? MAX_WORKERS : cores - 1;
+    for (int i = 0; i < worker_count; i++) {
+        struct worker *w = &workers[i];
+        w->scratch = (r3_clip_vertex *)malloc((size_t)scratch_capacity * sizeof *w->scratch);
+        w->start = CreateEventA(NULL, FALSE, FALSE, NULL);
+        w->done = CreateEventA(NULL, FALSE, FALSE, NULL);
+        w->thread = CreateThread(NULL, 0, worker_main, w, 0, NULL);
+        if (!w->scratch || !w->start || !w->done || !w->thread) { worker_count = i; break; }
+    }
+    snprintf(threads_label, sizeof threads_label, "Threads (%d)", worker_count + 1);
+}
+
+/* A frame: prepared once, then drawn by every thread in its band. Each band draws through a copy of ctx; they all
+   end with the same blend phase, which goes back into ctx so the dithering moves on between frames. */
+static void render_scene(float t)
+{
+    prepare_frame(t);
+    int bands = settings.threads ? worker_count + 1 : 1;
+    HANDLE done[MAX_WORKERS];
+    for (int i = 0; i < bands - 1; i++) {
+        struct worker *w = &workers[i];
+        w->ctx = ctx;
+        w->ctx.scratch = w->scratch;
+        r3_set_band(&w->ctx, height * (i + 1) / bands, height * (i + 2) / bands);
+        done[i] = w->done;
+        SetEvent(w->start);
+    }
+    r3_context mine = ctx;
+    r3_set_band(&mine, 0, height / bands);
+    draw_frame(&mine);
+    if (bands > 1) WaitForMultipleObjects((DWORD)(bands - 1), done, TRUE, INFINITE);
+    ctx.blend_phase = mine.blend_phase;
 }
 
 /* ------------------------------------------------------------------------------------------------------------ */
@@ -626,6 +716,7 @@ static LRESULT CALLBACK window_proc(HWND hwnd, UINT message, WPARAM wp, LPARAM l
         case 'N': settings.normal_maps = !settings.normal_maps; break;
         case 'M': settings.mipmaps = !settings.mipmaps; break;
         case 'F': settings.fog = !settings.fog; break;
+        case 'J': settings.threads = !settings.threads; break;
         case 'H': settings.shadows = !settings.shadows; break;
         case 'P': settings.particles = !settings.particles; break;
         case 'L': settings.lantern = !settings.lantern; break;
@@ -724,6 +815,7 @@ static void draw_ui(double frame_ms, double render_ms, double fps)
         r3_ui_checkbox(&ui, "Normal maps", &settings.normal_maps);
         r3_ui_checkbox(&ui, "Mipmaps", &settings.mipmaps);
         r3_ui_checkbox(&ui, "Fog", &settings.fog);
+        r3_ui_checkbox(&ui, threads_label, &settings.threads);
         r3_ui_checkbox(&ui, "Stencil shadows", &settings.shadows);
         r3_ui_checkbox(&ui, "Particles", &settings.particles);
         r3_ui_checkbox(&ui, "Glass (alpha)", &settings.translucency);
@@ -745,7 +837,7 @@ static void draw_ui(double frame_ms, double render_ms, double fps)
     } else {
         r3_ui_text(&ui, 6 * s, 6 * s, gold, "R3D  %dx%d  %.0f fps  %.2f ms", width, height, fps, render_ms);
     }
-    const char *help = "F1 panel  RMB+WASD/QE fly  1-6 resolution  N/M/F/H/P/L/T toggles  Esc quit";
+    const char *help = "F1 panel  RMB+WASD/QE fly  1-6 resolution  N/M/F/J/H/P/L/T toggles  Esc quit";
     if (r3_ui_text_width(&ui, help) + 12 * s <= width) r3_ui_text(&ui, 6 * s, height - line - 4 * s, dim, "%s", help);
     (void)frame_ms;
     r3_ui_end(&ui);
@@ -771,6 +863,7 @@ int WINAPI WinMain(HINSTANCE instance, HINSTANCE previous, LPSTR command_line, i
     }
     camera_look_at(start_eye, suzanne_at);
     set_resolution(settings.resolution);
+    start_workers();
 
     /* r3d_win32_demo --capture: no window; renders one tour frame at every resolution, writes
        capture_<w>x<h>.bmp and capture.txt (milliseconds per frame) next to the exe, and exits. */
@@ -787,15 +880,32 @@ int WINAPI WinMain(HINSTANCE instance, HINSTANCE previous, LPSTR command_line, i
         for (int res = 0; res < RESOLUTION_COUNT; res++) {
             set_resolution(res);
             tour_camera(14.0f);
-            double begin = now_seconds();
-            for (int k = 0; k < 10; k++) render_scene(14.0f);
-            double ms = (now_seconds() - begin) * 100.0;
-            draw_ui(ms, ms, 1000.0 / ms); /* panels size themselves from the previous frame */
+            double ms[2];
+            for (int threaded = 0; threaded < 2; threaded++) {
+                settings.threads = threaded;
+                double begin = now_seconds();
+                for (int k = 0; k < 10; k++) render_scene(14.0f);
+                ms[threaded] = (now_seconds() - begin) * 100.0;
+            }
+            /* the same frame on one thread and on all of them, from the same blend phase */
+            uint32_t phase = ctx.blend_phase;
+            uint16_t *single = (uint16_t *)malloc((size_t)width * height * sizeof *single);
+            settings.threads = 0;
             render_scene(14.0f);
-            draw_ui(ms, ms, 1000.0 / ms);
+            if (single) memcpy(single, color_buffer, (size_t)width * height * sizeof *single);
+            ctx.blend_phase = phase;
+            settings.threads = 1;
+            render_scene(14.0f);
+            int same = single && memcmp(single, color_buffer, (size_t)width * height * sizeof *single) == 0;
+            free(single);
+            draw_ui(ms[1], ms[1], 1000.0 / ms[1]); /* panels size themselves from the previous frame */
+            render_scene(14.0f);
+            draw_ui(ms[1], ms[1], 1000.0 / ms[1]);
             snprintf(path, sizeof path, "%s\\capture_%dx%d.bmp", exe_folder, width, height);
             save_bmp_565(path, color_buffer, width, height);
-            if (log) fprintf(log, "%dx%d: %.2f ms (%.0f fps), %d triangles\n", width, height, ms, 1000.0 / ms, triangles_drawn);
+            if (log)
+                fprintf(log, "%dx%d: %.2f ms on 1 thread, %.2f ms on %d (%.1fx), %s, %d triangles\n", width, height, ms[0],
+                        ms[1], worker_count + 1, ms[0] / ms[1], same ? "same pixels" : "PIXELS DIFFER", triangles_drawn);
         }
         if (log) fclose(log);
         return 0;

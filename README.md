@@ -18,6 +18,7 @@ browser, on a handheld, a microcontroller with an FPU or a homebrew console ([do
 - Perspective-correct textured triangles, a 16-bit depth buffer, near and frustum clipping
 - Mipmaps, chosen per span, also for normal maps and sprites; alpha-cut textures keep their coverage
 - Distance fog per pixel, for meshes and sprites in every blend mode
+- Drawing one frame on several threads in bands of rows, with the same pixels as one thread
 - Per-vertex lighting: ambient plus up to 8 directional or point lights, and lightmaps on top
 - Normal maps that ride on the vertex lighting: plain Lambert per pixel for one light, for two multiplies and an add
 - Stencil shadow volumes
@@ -60,7 +61,7 @@ target_link_libraries(my_game PRIVATE r3d::model)   # renderer, UI, particles an
 | `r3d_model.h`, `r3d_model.c`, `r3d_obj.c`, `r3d_map.c`, `r3d_iqm.c` | Loaders and skinning (`r3d_model_internal.h` is private to them) |
 | `demo.c` | A benchmark: a lightmapped floor, two cubes and their shadows; prints ms per frame |
 | `examples/showcase.c` | The scene in the pictures |
-| `tests/` | Six test programs, run by `ctest`; `tests/assets` holds the exporter files they check against |
+| `tests/` | Seven test programs, run by `ctest`; `tests/assets` holds the exporter files they check against |
 
 ## Drawing
 
@@ -151,6 +152,35 @@ fade out instead, so they do not light the fog up. The blend runs in 32 steps on
 the ordered dither of the blending rounds the steps so they show no bands. The UI and `r3_fill_rect` are not
 fogged. `end <= start` turns fog off, as `r3_init` leaves it; then meshes draw as before, at the same speed. On
 the benchmark scene with fog over most of the floor a frame takes about 17 percent longer.
+
+## Several threads
+
+R3D starts no threads itself, but a frame can be split between threads in bands of rows. Each thread gets a context
+of its own over the same buffers, with its own scratch (the vertices of the mesh being drawn go there), and draws
+the whole frame into its band:
+
+```c
+/* once per frame, on one thread: camera, lights and fog in ctx; particles sorted */
+r3_emitter_prepare(&ctx, &fire);
+
+/* on thread i of n */
+r3_context band = ctx;                           /* same buffers, camera, lights and fog */
+band.scratch = my_scratch[i];
+r3_set_band(&band, height * i / n, height * (i + 1) / n);
+r3_clear(&band, sky);                            /* clears only the band's rows */
+r3_draw_mesh(&band, &level, &identity);          /* ...the whole frame, as for one thread */
+r3_apply_shadows(&band);
+r3_emitter_draw_prepared(&band, &fire);          /* reads the particles, does not sort them */
+
+/* after all threads: */
+ctx.blend_phase = band.blend_phase;              /* every band ends on the same phase */
+```
+
+Every pixel is worked out the same way whichever band it is in, so the threads together give byte for byte the
+picture of one thread; `tests/test_bands.c` checks it on a scene with every feature. Every band transforms all
+vertices again, but only lights those of triangles that reach it and face the camera, so the gain grows with the
+resolution: in the Windows demo (16 threads, 8 cores) a frame takes 2.3 times less at 320 x 180 and 5.6 times less
+at 1920 x 1080. The demo's `main.c` has the whole thing with Win32 threads in about fifty lines.
 
 ## Normal maps
 
@@ -275,9 +305,10 @@ big-endian CPUs and on those that fault on unaligned access.
 
 ## Tests
 
-`ctest` runs six programs: the loaders against real exporter files plus fuzzing, blending and particles,
+`ctest` runs seven programs: the loaders against real exporter files plus fuzzing, blending and particles,
 normal mapping against plain Lambert, mipmap building and which level each surface reads, fog in every blend mode
-and across a slanted wall, and every UI widget by mouse and by keys. Their expected values are worked
+and across a slanted wall, a full scene drawn in bands against the same scene drawn whole, and every UI widget by
+mouse and by keys. Their expected values are worked
 out by hand, not recorded from the renderer, and each test was checked by breaking the code it guards. To check
 the IQM conventions against the IQM project's own sample, download `mrfixit.iqm` from the
 [IQM repository](https://github.com/lsalzman/iqm/tree/master/demo) and configure with

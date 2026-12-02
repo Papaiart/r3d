@@ -64,6 +64,10 @@ void r3_emitter_burst(r3_emitter *emitter, int count);
 void r3_emitter_update(r3_emitter *emitter, float seconds);
 /* Draws the living particles; ALPHA emitters are sorted far to near first. */
 void r3_emitter_draw(r3_context *ctx, r3_emitter *emitter);
+/* r3_emitter_draw in two steps, for drawing in bands on several threads (see r3_set_band): prepare sorts the
+   particles (ALPHA) and builds the sprites once per frame, draw_prepared only reads them. */
+void r3_emitter_prepare(const r3_context *ctx, r3_emitter *emitter);
+void r3_emitter_draw_prepared(r3_context *ctx, const r3_emitter *emitter);
 
 /* Fills a soft round sprite texture: white texels, alpha falling off from the centre (texels and alpha hold
    1 << (2 * size_bits) entries). hardness 0 = smooth to the edge, 1 = a hard disc. */

@@ -93,6 +93,7 @@ typedef struct {
     float x, y, w, u, v, lightmap_u, lightmap_v, r, g, b;
     float diffuse_r, diffuse_g, diffuse_b, slope_u, slope_v; /* normal-mapped meshes only */
     uint8_t outcode;
+    uint8_t lit; /* r3_draw_mesh lights a vertex when the first triangle that is drawn needs it */
 } r3_clip_vertex;
 
 typedef struct {
@@ -113,6 +114,7 @@ typedef struct {
     /* distance fog, set by r3_set_fog; off while fog_end <= fog_start (as r3_init leaves it) */
     uint16_t fog_color;
     float fog_start, fog_end;
+    int band_begin, band_end; /* the rows drawn, set by r3_set_band; r3_init: all of them */
 } r3_context;
 
 r3_vec3 r3_vec3_make(float x, float y, float z);
@@ -141,6 +143,15 @@ void r3_clear(r3_context *ctx, uint16_t clear_color);
  * the background matches. end <= start turns it off. Shadows from r3_apply_shadows darken fogged pixels too.
  */
 void r3_set_fog(r3_context *ctx, uint16_t color, float start, float end);
+/*
+ * Limits everything drawn through this context - meshes, shadows, sprites, r3_clear, r3_apply_shadows,
+ * r3_fill_rect - to the rows y_begin .. y_end - 1. For drawing one frame on several threads: give each thread its
+ * own context (r3_init with the same colour, depth and stencil buffers but its own scratch), set the same camera,
+ * lights and fog, give each a band of its own, and let each draw the whole frame. Every pixel comes out exactly as
+ * one context drawing alone would make it. Each band transforms the vertices again, but lights only those of
+ * triangles that reach it. Particles: r3_emitter_prepare once, then r3_emitter_draw_prepared from every thread.
+ */
+void r3_set_band(r3_context *ctx, int y_begin, int y_end);
 
 void r3_mesh_build_adjacency(r3_mesh *mesh, int32_t *adjacency);
 /* Per-vertex tangents for normal mapping, 4 floats per vertex, from the positions, normals and texture

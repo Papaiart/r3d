@@ -257,6 +257,8 @@ void r3_init(r3_context *ctx, int width, int height, uint16_t *color, uint16_t *
     ctx->scratch = scratch;
     ctx->scratch_capacity = scratch_capacity;
     ctx->shadow_brightness = 128;
+    ctx->band_begin = 0;
+    ctx->band_end = height;
     r3_mat4 identity = r3_mat4_identity();
     r3_set_camera(ctx, &identity, 1.0f, 0.1f);
 }
@@ -310,12 +312,20 @@ static uint16_t fog_pixel(uint16_t c, int amount, uint32_t fog_target, int thres
     return (uint16_t)(mixed | mixed >> 16);
 }
 
+void r3_set_band(r3_context *ctx, int y_begin, int y_end)
+{
+    ctx->band_begin = y_begin < 0 ? 0 : y_begin > ctx->height ? ctx->height : y_begin;
+    ctx->band_end = y_end < ctx->band_begin ? ctx->band_begin : y_end > ctx->height ? ctx->height : y_end;
+}
+
 void r3_clear(r3_context *ctx, uint16_t clear_color)
 {
-    int count = ctx->width * ctx->height;
-    for (int i = 0; i < count; i++) ctx->color[i] = clear_color;
-    memset(ctx->depth, 0, (size_t)count * sizeof *ctx->depth);
-    if (ctx->stencil) memset(ctx->stencil, 0, (size_t)count);
+    size_t first = (size_t)ctx->band_begin * (size_t)ctx->width;
+    size_t count = (size_t)(ctx->band_end - ctx->band_begin) * (size_t)ctx->width;
+    uint16_t *color = ctx->color + first;
+    for (size_t i = 0; i < count; i++) color[i] = clear_color;
+    memset(ctx->depth + first, 0, count * sizeof *ctx->depth);
+    if (ctx->stencil) memset(ctx->stencil + first, 0, count);
 }
 
 static float plane_distance(const r3_clip_vertex *v, int plane, float near_plane)
@@ -755,8 +765,8 @@ static void raster_triangle(r3_context *ctx, const screen_vertex *v0, const scre
     if (bottom->y < top->y) { swap = top; top = bottom; bottom = swap; }
     if (bottom->y < mid->y) { swap = mid; mid = bottom; bottom = swap; }
 
-    int y_begin = clamp_int(ceil_int(top->y - 0.5f), 0, ctx->height);
-    int y_end = clamp_int(ceil_int(bottom->y - 0.5f), 0, ctx->height);
+    int y_begin = clamp_int(ceil_int(top->y - 0.5f), ctx->band_begin, ctx->band_end);
+    int y_end = clamp_int(ceil_int(bottom->y - 0.5f), ctx->band_begin, ctx->band_end);
     if (y_begin >= y_end) return;
 
     const int mipped = rs->texture_levels > 0 || rs->normal_levels > 0;
@@ -777,6 +787,29 @@ static void raster_triangle(r3_context *ctx, const screen_vertex *v0, const scre
         if (rs->stencil_mode) stencil_span(ctx, y, x_begin, x_end, base, dx, dy, stencil_delta);
         else span(ctx, y, x_begin, x_end, base, dx, dy, rs);
     }
+}
+
+/* twice the signed area on screen; negative faces the camera */
+static float polygon_area(const screen_vertex *screen, int count)
+{
+    float area = 0.0f;
+    for (int i = 0; i < count; i++) {
+        int j = (i + 1) % count;
+        area += screen[i].x * screen[j].y - screen[j].x * screen[i].y;
+    }
+    return area;
+}
+
+/* whether a polygon leaves every row of the band alone (raster_triangle's own row rule, on the whole polygon) */
+static int misses_band(const r3_context *ctx, const screen_vertex *screen, int count)
+{
+    float top = screen[0].y, bottom = screen[0].y;
+    for (int i = 1; i < count; i++) {
+        if (screen[i].y < top) top = screen[i].y;
+        if (screen[i].y > bottom) bottom = screen[i].y;
+    }
+    if (!(top == top && bottom == bottom)) return 0; /* NaN: let the rasterizer have its say */
+    return ceil_int(bottom - 0.5f) <= ctx->band_begin || ceil_int(top - 0.5f) >= ctx->band_end;
 }
 
 static void draw_triangle(r3_context *ctx, const r3_clip_vertex *a, const r3_clip_vertex *b, const r3_clip_vertex *c,
@@ -801,12 +834,9 @@ static void draw_triangle(r3_context *ctx, const r3_clip_vertex *a, const r3_cli
     }
 
     screen_vertex screen[MAX_POLYGON_VERTICES];
-    float area = 0.0f;
     for (int i = 0; i < count; i++) project_position(ctx, corners[i], &screen[i]);
-    for (int i = 0; i < count; i++) {
-        int j = (i + 1) % count;
-        area += screen[i].x * screen[j].y - screen[j].x * screen[i].y;
-    }
+    if (misses_band(ctx, screen, count)) return;
+    float area = polygon_area(screen, count);
 
     int stencil_delta = 0;
     if (rs->stencil_mode) {
@@ -887,6 +917,30 @@ static void light_vertex_bumped(const r3_context *ctx, r3_vec3 position, r3_vec3
     }
 }
 
+/* the light at vertex i of the mesh, into its scratch entry */
+static void light_mesh_vertex(const r3_context *ctx, const r3_mesh *mesh, const r3_mat4 *model, int normal_mapped, int i,
+                              r3_clip_vertex *target)
+{
+    const r3_vertex *source = &mesh->vertices[i];
+    r3_vec3 world = transform_point(model, source->position);
+    r3_vec3 normal = r3_vec3_normalize(transform_direction(model, source->normal));
+    target->lit = 1;
+    if (!normal_mapped) {
+        light_vertex(ctx, world, normal, target);
+        return;
+    }
+    /* the bitangent is transformed, not rebuilt with a cross product, so a mirroring model matrix keeps it */
+    const float *t = mesh->tangents + (size_t)i * 4;
+    r3_vec3 local_tangent = r3_vec3_make(t[0], t[1], t[2]);
+    r3_vec3 local_bitangent = scale(cross(source->normal, local_tangent), t[3]);
+    r3_vec3 tangent = transform_direction(model, local_tangent);
+    tangent = r3_vec3_normalize(sub(tangent, scale(normal, dot(normal, tangent))));
+    r3_vec3 bitangent = transform_direction(model, local_bitangent);
+    bitangent = sub(bitangent, scale(normal, dot(normal, bitangent)));
+    bitangent = r3_vec3_normalize(sub(bitangent, scale(tangent, dot(tangent, bitangent))));
+    light_vertex_bumped(ctx, world, normal, tangent, bitangent, target);
+}
+
 void r3_draw_mesh(r3_context *ctx, const r3_mesh *mesh, const r3_mat4 *model)
 {
     if (mesh->vertex_count > ctx->scratch_capacity) return;
@@ -915,31 +969,29 @@ void r3_draw_mesh(r3_context *ctx, const r3_mesh *mesh, const r3_mat4 *model)
     for (int i = 0; i < mesh->vertex_count; i++) {
         const r3_vertex *source = &mesh->vertices[i];
         r3_clip_vertex *target = &ctx->scratch[i];
-        r3_vec3 world = transform_point(model, source->position);
-        r3_vec3 normal = r3_vec3_normalize(transform_direction(model, source->normal));
-        to_clip(ctx, world, target);
+        to_clip(ctx, transform_point(model, source->position), target);
         target->u = source->u * texture_width;
         target->v = source->v * texture_height;
         target->lightmap_u = source->lightmap_u * lightmap_width;
         target->lightmap_v = source->lightmap_v * lightmap_height;
-        if (!normal_map) {
-            light_vertex(ctx, world, normal, target);
-            continue;
-        }
-        /* the bitangent is transformed, not rebuilt with a cross product, so a mirroring model matrix keeps it */
-        const float *t = mesh->tangents + (size_t)i * 4;
-        r3_vec3 local_tangent = r3_vec3_make(t[0], t[1], t[2]);
-        r3_vec3 local_bitangent = scale(cross(source->normal, local_tangent), t[3]);
-        r3_vec3 tangent = transform_direction(model, local_tangent);
-        tangent = r3_vec3_normalize(sub(tangent, scale(normal, dot(normal, tangent))));
-        r3_vec3 bitangent = transform_direction(model, local_bitangent);
-        bitangent = sub(bitangent, scale(normal, dot(normal, bitangent)));
-        bitangent = r3_vec3_normalize(sub(bitangent, scale(tangent, dot(tangent, bitangent))));
-        light_vertex_bumped(ctx, world, normal, tangent, bitangent, target);
+        target->lit = 0;
     }
+    /* Lighting is most of a vertex's cost, so it waits for the first drawn triangle that needs the vertex: triangles
+       outside the view, facing away or outside the band never pay for it. A triangle that needs no clipping is
+       culled here with draw_triangle's own tests, on the same projected positions. */
     const uint16_t *indices = mesh->indices;
-    for (int t = 0; t < mesh->triangle_count; t++, indices += 3)
-        draw_triangle(ctx, &ctx->scratch[indices[0]], &ctx->scratch[indices[1]], &ctx->scratch[indices[2]], &rs);
+    for (int t = 0; t < mesh->triangle_count; t++, indices += 3) {
+        r3_clip_vertex *corner[3] = { &ctx->scratch[indices[0]], &ctx->scratch[indices[1]], &ctx->scratch[indices[2]] };
+        if (corner[0]->outcode & corner[1]->outcode & corner[2]->outcode) continue;
+        if (!(corner[0]->outcode | corner[1]->outcode | corner[2]->outcode)) {
+            screen_vertex screen[3];
+            for (int k = 0; k < 3; k++) project_position(ctx, corner[k], &screen[k]);
+            if (misses_band(ctx, screen, 3) || polygon_area(screen, 3) >= 0.0f) continue;
+        }
+        for (int k = 0; k < 3; k++)
+            if (!corner[k]->lit) light_mesh_vertex(ctx, mesh, model, normal_map != NULL, indices[k], corner[k]);
+        draw_triangle(ctx, corner[0], corner[1], corner[2], &rs);
+    }
 }
 
 static int same_position(r3_vec3 a, r3_vec3 b) { return a.x == b.x && a.y == b.y && a.z == b.z; }
@@ -1007,10 +1059,12 @@ void r3_draw_shadow_volume(r3_context *ctx, const r3_mesh *mesh, const r3_mat4 *
 
 void r3_apply_shadows(r3_context *ctx)
 {
-    int count = ctx->width * ctx->height, k = ctx->shadow_brightness;
-    uint16_t *color = ctx->color;
-    uint8_t *stencil = ctx->stencil;
-    for (int i = 0; i < count; i++) {
+    size_t first = (size_t)ctx->band_begin * (size_t)ctx->width;
+    size_t count = (size_t)(ctx->band_end - ctx->band_begin) * (size_t)ctx->width;
+    int k = ctx->shadow_brightness;
+    uint16_t *color = ctx->color + first;
+    uint8_t *stencil = ctx->stencil + first;
+    for (size_t i = 0; i < count; i++) {
         if (!stencil[i]) continue;
         uint16_t c = color[i];
         color[i] = (uint16_t)(((((c >> 11) * k) >> 8) << 11) | (((((c >> 5) & 63) * k) >> 8) << 5) | (((c & 31) * k) >> 8));
@@ -1053,7 +1107,10 @@ void r3_draw_sprites(r3_context *ctx, const r3_sprite *sprites, int count, const
         if (x_begin >= x_end || y_begin >= y_end) continue;
 
         uint16_t z = (uint16_t)((uint32_t)(inv_w * ctx->depth_scale) >> DEPTH_SHIFT);
-        const uint32_t phase = ctx->blend_phase++;
+        const uint32_t phase = ctx->blend_phase++; /* before the band: every band must count the same sprites */
+        if (y_begin < ctx->band_begin) y_begin = ctx->band_begin;
+        if (y_end > ctx->band_end) y_end = ctx->band_end;
+        if (y_begin >= y_end) continue;
         /* one mip level for the whole sprite: it faces the camera, so texels per pixel are the same everywhere */
         float base_texels_x = (float)(1 << t->width_bits) / (2.0f * half);
         float base_texels_y = (float)(1 << t->height_bits) / (2.0f * half);
@@ -1319,7 +1376,9 @@ void r3_fill_rect(r3_context *ctx, int x, int y, int width, int height, uint16_t
     if (x1 > ctx->width) x1 = ctx->width;
     if (y1 > ctx->height) y1 = ctx->height;
     if (x0 >= x1 || y0 >= y1) return;
-    const uint32_t phase = ctx->blend_phase++;
+    const uint32_t phase = ctx->blend_phase++; /* before the band, as for sprites */
+    if (y0 < ctx->band_begin) y0 = ctx->band_begin;
+    if (y1 > ctx->band_end) y1 = ctx->band_end;
     const int a = unit_256(alpha);
     for (int64_t row = y0; row < y1; row++) {
         uint16_t *pixel = ctx->color + row * ctx->width + x0;

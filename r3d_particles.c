@@ -112,7 +112,7 @@ static uint8_t to_byte(float value)
     return (uint8_t)(value <= 0.0f ? 0 : value >= 255.0f ? 255 : (int)(value + 0.5f));
 }
 
-void r3_emitter_draw(r3_context *ctx, r3_emitter *emitter)
+void r3_emitter_prepare(const r3_context *ctx, r3_emitter *emitter)
 {
     const r3_emitter_desc *d = &emitter->desc;
     const float *v = ctx->view.m;
@@ -143,7 +143,18 @@ void r3_emitter_draw(r3_context *ctx, r3_emitter *emitter)
         s->b = to_byte(mix(d->color_start.z, d->color_end.z, t));
         s->a = to_byte(mix(d->alpha_start, d->alpha_end, t));
     }
-    r3_draw_sprites(ctx, emitter->sprites, count, d->texture, d->blend, d->alpha_cut);
+}
+
+void r3_emitter_draw_prepared(r3_context *ctx, const r3_emitter *emitter)
+{
+    const r3_emitter_desc *d = &emitter->desc;
+    if (emitter->count) r3_draw_sprites(ctx, emitter->sprites, emitter->count, d->texture, d->blend, d->alpha_cut);
+}
+
+void r3_emitter_draw(r3_context *ctx, r3_emitter *emitter)
+{
+    r3_emitter_prepare(ctx, emitter);
+    r3_emitter_draw_prepared(ctx, emitter);
 }
 
 void r3_particle_disc(r3_texture *texture, uint16_t *texels, uint8_t *alpha, int size_bits, float hardness)

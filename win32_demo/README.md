@@ -18,6 +18,8 @@ What it shows:
 - dynamic lights: the fire, an orbiting blue lamp, moonlight and a lantern that follows the camera
 - the immediate-mode UI, usable with the mouse or the keyboard
 - the internal resolution, switchable while the demo runs, from 320x180 up to 1920x1080
+- every core drawing: each thread draws the frame into a band of rows, with the same pixels as one thread
+  (5.6 times faster at 1920x1080 on 8 cores / 16 threads)
 
 The RGB565 colour buffer goes straight to the window through GDI (`StretchDIBits` with `BI_BITFIELDS`), with no
 conversion pass.
@@ -42,12 +44,13 @@ can also live anywhere else.
 | Right mouse + move | Look around (stops the camera tour) |
 | W A S D, Q E, wheel | Fly (hold Shift to go faster) |
 | 1 to 6 | Resolution: 320x180, 480x270, 640x360, 960x540, 1280x720, 1920x1080 |
-| N / M / F / H / P / L / T | Normal maps / mipmaps / fog / shadows / particles / lantern / camera tour |
+| N / M / F / J / H / P / L / T | Normal maps / mipmaps / fog / threads / shadows / particles / lantern / camera tour |
 | Arrow keys, Enter | Move between and change the UI widgets |
 | F12 | Save a BMP screenshot next to the exe |
 | Esc | Quit |
 
 ## Benchmark
 
-`r3d_win32_demo.exe --capture` opens no window. It renders the same tour frame at every resolution, then writes
-`capture_<w>x<h>.bmp` and `capture.txt` (milliseconds per frame) next to the exe.
+`r3d_win32_demo.exe --capture` opens no window. It renders the same tour frame at every resolution, on one thread
+and on all of them, then writes `capture_<w>x<h>.bmp` and `capture.txt` next to the exe: milliseconds per frame
+both ways, and whether the two frames have the same pixels.
