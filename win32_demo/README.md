@@ -1,0 +1,49 @@
+# R3D Windows demo
+
+A real-time, interactive scene in a plain Win32 window that shows what the R3D software renderer can do. It is
+a separate project: it uses the engine only through its public headers and links `r3d::model`, the way an
+application would.
+
+What it shows:
+
+- a level loaded from a Quake `.map` (Valve 220), with normal-mapped brick, floor tiles and stone pillars
+- Blender's Suzanne loaded from an OBJ, turning on its pedestal, with per-vertex lighting
+- stencil shadow volumes from the crate and a floating cube, cast by the flickering fire
+- fire, sparks (additive) and smoke (alpha-blended) particles
+- an alpha-cut grate and alpha-blended glass
+- dynamic lights: the fire, an orbiting blue lamp, moonlight and a lantern that follows the camera
+- the immediate-mode UI, usable with the mouse or the keyboard
+- the internal resolution, switchable while the demo runs, from 320x180 up to 1920x1080
+
+The RGB565 colour buffer goes straight to the window through GDI (`StretchDIBits` with `BI_BITFIELDS`), with no
+conversion pass.
+
+## Build and run
+
+```powershell
+cmake -S win32_demo -B win32_demo/build
+cmake --build win32_demo/build --config Release
+win32_demo/build/Release/r3d_win32_demo.exe
+```
+
+The build copies the level and the model from the engine's `examples/assets` and `tests/assets` into an
+`assets` folder next to the exe. `R3D_ROOT` (CMake cache variable) points at the engine folder, so this folder
+can also live anywhere else.
+
+## Controls
+
+| Key | Action |
+|---|---|
+| F1 | Show or hide the panels |
+| Right mouse + move | Look around (stops the camera tour) |
+| W A S D, Q E, wheel | Fly (hold Shift to go faster) |
+| 1 to 6 | Resolution: 320x180, 480x270, 640x360, 960x540, 1280x720, 1920x1080 |
+| N / H / P / L / T | Normal maps / shadows / particles / lantern / camera tour |
+| Arrow keys, Enter | Move between and change the UI widgets |
+| F12 | Save a BMP screenshot next to the exe |
+| Esc | Quit |
+
+## Benchmark
+
+`r3d_win32_demo.exe --capture` opens no window. It renders the same tour frame at every resolution, then writes
+`capture_<w>x<h>.bmp` and `capture.txt` (milliseconds per frame) next to the exe.
