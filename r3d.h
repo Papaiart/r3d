@@ -12,6 +12,7 @@ typedef struct { float m[16]; } r3_mat4;
 typedef struct {
     const uint16_t *texels;
     uint8_t width_bits, height_bits;
+    const uint8_t *alpha; /* optional coverage per texel, same layout as texels (255 = solid); NULL = solid */
 } r3_texture;
 
 typedef struct {
@@ -19,13 +20,35 @@ typedef struct {
     float u, v, lightmap_u, lightmap_v;
 } r3_vertex;
 
+/*
+ * How a mesh or sprite reaches the colour buffer. Translucent ones (ALPHA, ADD) are depth tested but write no
+ * depth: draw them after everything opaque and after r3_apply_shadows, ALPHA ones from far to near.
+ */
+typedef enum {
+    R3_BLEND_OPAQUE, /* replaces the pixel and writes depth */
+    R3_BLEND_ALPHA,  /* colour * a + pixel * (1 - a) */
+    R3_BLEND_ADD     /* pixel + colour * a, saturating: fire, sparks, glows */
+} r3_blend;
+
 typedef struct {
     const r3_vertex *vertices;
     const uint16_t *indices;
     int32_t *adjacency;
     int vertex_count, triangle_count;
     const r3_texture *texture, *lightmap;
+    /* Zero means opaque, so meshes written before these fields existed draw as they did. */
+    r3_blend blend;
+    uint8_t alpha_cut;    /* texels whose alpha is below this are not drawn at all, nor written to depth (0 = off) */
+    uint8_t transparency; /* ALPHA and ADD: 0 = the texture's own alpha, 255 = invisible */
 } r3_mesh;
+
+/* A camera-facing square, drawn by r3_draw_sprites: particles, glows, distant foliage. */
+typedef struct {
+    r3_vec3 position;  /* centre, world space */
+    float size;        /* full width in world units */
+    uint8_t r, g, b;   /* tint: multiplies the texture (255 = as it is) */
+    uint8_t a;         /* opacity: multiplies the texture's alpha */
+} r3_sprite;
 
 typedef enum { R3_LIGHT_DIRECTIONAL, R3_LIGHT_POINT } r3_light_type;
 
@@ -54,6 +77,7 @@ typedef struct {
     r3_light lights[R3_MAX_LIGHTS];
     int light_count;
     int shadow_brightness;
+    uint32_t blend_phase; /* advances with every translucent draw, so stacked layers round differently */
 } r3_context;
 
 r3_vec3 r3_vec3_make(float x, float y, float z);
@@ -80,5 +104,10 @@ void r3_mesh_build_adjacency(r3_mesh *mesh, int32_t *adjacency);
 void r3_draw_mesh(r3_context *ctx, const r3_mesh *mesh, const r3_mat4 *model);
 void r3_draw_shadow_volume(r3_context *ctx, const r3_mesh *mesh, const r3_mat4 *model, const r3_light *light, float extrusion);
 void r3_apply_shadows(r3_context *ctx);
+
+/* Draws the sprites in the order given (sort far to near for R3_BLEND_ALPHA). They are unlit: the tint is their
+   colour. alpha_cut compares the texture's alpha, as for meshes. texture NULL draws solid squares. */
+void r3_draw_sprites(r3_context *ctx, const r3_sprite *sprites, int count, const r3_texture *texture, r3_blend blend,
+                     uint8_t alpha_cut);
 
 #endif

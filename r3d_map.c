@@ -240,8 +240,10 @@ static void parse_face(map_state *s)
         quake_axes(&face, face.s_offset, face.t_offset, rotation, x_scale, y_scale);
     }
 
-    face.material = r3i_material(&s->builder, name, name_length, NULL, 0, r3_vec3_make(1.0f, 1.0f, 1.0f),
-                                 is_tool_texture(name, name_length));
+    r3i_look look = r3i_default_look();
+    look.hidden = is_tool_texture(name, name_length);
+    if (name[0] == '{') look.alpha_cut = 128; /* Half-Life: the palette's last colour is see-through */
+    face.material = r3i_material(&s->builder, name, name_length, NULL, 0, &look);
     if (face.material < 0) { s->failed = 1; return; }
     const r3_texture *texture = s->builder.materials[face.material].texture;
     face.texture_width = texture ? (double)(1u << texture->width_bits) : 64.0;
@@ -327,7 +329,7 @@ static void build_brush(map_state *s)
         for (int j = 0; j < i && !duplicate; j++)
             duplicate = dot3(face->normal, s->faces[j].normal) > 1.0 - 1e-9 &&
                         fabs(face->distance - s->faces[j].distance) < ON_EPSILON;
-        if (duplicate || s->builder.materials[face->material].hidden) continue;
+        if (duplicate || s->builder.materials[face->material].look.hidden) continue;
 
         /* a huge square on the plane (qbsp's BaseWindingForPlane), then cut by every other plane */
         int major = 0;

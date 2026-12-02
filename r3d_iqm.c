@@ -224,10 +224,10 @@ int r3_load_iqm(r3_skin *skin, const void *data, size_t size, r3_load_params *pa
         size_t name_length = 0;
         const char *material_name = text_at(&f, u32(mesh + 4), &name_length);
         if (!material_name) material_name = "";
-        int material = r3i_material(&b, material_name, name_length, material_name, name_length,
-                                    r3_vec3_make(1.0f, 1.0f, 1.0f), 0);
+        r3i_look look = r3i_default_look();
+        int material = r3i_material(&b, material_name, name_length, material_name, name_length, &look);
         if (material < 0) goto done;
-        if (b.materials[material].hidden || !mesh_vertices) continue;
+        if (b.materials[material].look.hidden || !mesh_vertices) continue;
         r3i_begin_mesh(&b, material);
         if (!R3I_RESERVE(blend, blend_capacity, (b.vertex_count + mesh_vertices) * 8)) { r3i_out_of_memory(&b); goto done; }
         for (uint32_t i = 0; i < mesh_vertices; i++) {

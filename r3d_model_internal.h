@@ -40,11 +40,22 @@ int r3i_word_is(const char *word, size_t length, const char *literal);
 int r3i_equal_nocase(const char *a, size_t a_length, const char *b);
 
 /* ---- model builder ---- */
+/* What a loader knows about a material before the resolver sees it. */
 typedef struct {
-    size_t name, texture_file; /* offsets into strings, R3I_NONE when absent */
     r3_vec3 diffuse;
-    const r3_texture *texture;
     int hidden;
+    r3_blend blend;
+    uint8_t alpha_cut, transparency;
+    const char *alpha_file; /* not NUL-terminated; NULL when absent */
+    size_t alpha_file_length;
+} r3i_look;
+
+r3i_look r3i_default_look(void);
+
+typedef struct {
+    size_t name, texture_file, alpha_file; /* offsets into strings, R3I_NONE when absent */
+    r3i_look look;                          /* alpha_file there is unused once stored */
+    const r3_texture *texture;
 } r3i_material_entry;
 
 typedef struct {
@@ -68,7 +79,7 @@ void r3i_out_of_memory(r3i_builder *b);
 size_t r3i_string(r3i_builder *b, const char *text, size_t length);
 /* Finds the material by name or adds it and asks the resolver. -1 on failure. */
 int r3i_material(r3i_builder *b, const char *name, size_t name_length, const char *file, size_t file_length,
-                 r3_vec3 diffuse, int hidden);
+                 const r3i_look *look);
 void r3i_begin_mesh(r3i_builder *b, int material);
 /* Makes room for `count` more vertices in the current mesh; returns 1 when that started a new mesh. */
 int r3i_room(r3i_builder *b, int count);

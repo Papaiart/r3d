@@ -38,6 +38,13 @@ typedef struct {
     const r3_texture *texture; /* what the resolver returned; NULL draws white */
     int hidden;                /* hidden materials produce no geometry. MAP tool textures
                                   (clip, trigger, skip, nodraw...) start hidden. */
+    /* How the meshes of this material blend; copied to every r3_mesh made with it. The loaders fill them in
+       (OBJ: d / Tr below 1 make it R3_BLEND_ALPHA; MAP: a texture named {... is alpha cut at 128, the
+       Half-Life convention), and the resolver may change them. */
+    const char *alpha_file;    /* OBJ: map_d path from the MTL (the alpha the texture should carry); else NULL */
+    r3_blend blend;
+    uint8_t alpha_cut;
+    uint8_t transparency;
 } r3_material;
 
 /* Called once per material while loading. Return the texture to draw it with (or NULL),

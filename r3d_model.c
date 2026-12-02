@@ -193,8 +193,16 @@ size_t r3i_string(r3i_builder *b, const char *text, size_t length)
     return offset;
 }
 
+r3i_look r3i_default_look(void)
+{
+    r3i_look look;
+    memset(&look, 0, sizeof look);
+    look.diffuse = r3_vec3_make(1.0f, 1.0f, 1.0f);
+    return look;
+}
+
 int r3i_material(r3i_builder *b, const char *name, size_t name_length, const char *file, size_t file_length,
-                 r3_vec3 diffuse, int hidden)
+                 const r3i_look *look)
 {
     if (b->failed) return -1;
     for (size_t i = 0; i < b->material_count; i++) {
@@ -208,19 +216,27 @@ int r3i_material(r3i_builder *b, const char *name, size_t name_length, const cha
     r3i_material_entry *m = &b->materials[b->material_count];
     m->name = r3i_string(b, name, name_length);
     m->texture_file = file ? r3i_string(b, file, file_length) : R3I_NONE;
-    m->diffuse = diffuse;
+    m->alpha_file = look->alpha_file ? r3i_string(b, look->alpha_file, look->alpha_file_length) : R3I_NONE;
+    m->look = *look;
+    m->look.alpha_file = NULL;
     m->texture = NULL;
-    m->hidden = hidden;
     if (b->failed) return -1;
     if (b->params && b->params->resolve_texture) {
         r3_material view;
         view.name = b->strings + m->name;
         view.texture_file = m->texture_file == R3I_NONE ? NULL : b->strings + m->texture_file;
-        view.diffuse = diffuse;
+        view.alpha_file = m->alpha_file == R3I_NONE ? NULL : b->strings + m->alpha_file;
+        view.diffuse = look->diffuse;
         view.texture = NULL;
-        view.hidden = hidden;
+        view.hidden = look->hidden;
+        view.blend = look->blend;
+        view.alpha_cut = look->alpha_cut;
+        view.transparency = look->transparency;
         m->texture = b->params->resolve_texture(b->params->user, &view);
-        m->hidden = view.hidden;
+        m->look.hidden = view.hidden;
+        m->look.blend = view.blend;
+        m->look.alpha_cut = view.alpha_cut;
+        m->look.transparency = view.transparency;
     }
     return (int)b->material_count++;
 }
@@ -318,9 +334,13 @@ int r3i_finish(r3i_builder *b, r3_model *model, const char **strings)
         const r3i_material_entry *source = &b->materials[i];
         materials[i].name = pool + source->name;
         materials[i].texture_file = source->texture_file == R3I_NONE ? NULL : pool + source->texture_file;
-        materials[i].diffuse = source->diffuse;
+        materials[i].alpha_file = source->alpha_file == R3I_NONE ? NULL : pool + source->alpha_file;
+        materials[i].diffuse = source->look.diffuse;
         materials[i].texture = source->texture;
-        materials[i].hidden = source->hidden;
+        materials[i].hidden = source->look.hidden;
+        materials[i].blend = source->look.blend;
+        materials[i].alpha_cut = source->look.alpha_cut;
+        materials[i].transparency = source->look.transparency;
     }
     int max_vertex_count = 0;
     for (size_t i = 0; i < b->mesh_count; i++) {
@@ -333,6 +353,9 @@ int r3i_finish(r3i_builder *b, r3_model *model, const char **strings)
         mesh->triangle_count = (int)(source->index_count / 3);
         mesh->texture = b->materials[source->material].texture;
         mesh->lightmap = NULL;
+        mesh->blend = b->materials[source->material].look.blend;
+        mesh->alpha_cut = b->materials[source->material].look.alpha_cut;
+        mesh->transparency = b->materials[source->material].look.transparency;
         mesh_material[i] = source->material;
         if (mesh->vertex_count > max_vertex_count) max_vertex_count = mesh->vertex_count;
     }

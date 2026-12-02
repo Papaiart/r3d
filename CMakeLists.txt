@@ -22,8 +22,8 @@ function(r3d_warnings target)
     endif()
 endfunction()
 
-# The renderer: no allocation, no I/O, only libc math.
-add_library(r3d STATIC r3d.c r3d.h)
+# The renderer and the particle emitters: no allocation, no I/O, only libc math.
+add_library(r3d STATIC r3d.c r3d.h r3d_particles.c r3d_particles.h)
 add_library(r3d::r3d ALIAS r3d)
 target_include_directories(r3d PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
 target_compile_features(r3d PUBLIC c_std_99)
@@ -59,4 +59,8 @@ if(R3D_BUILD_TESTS)
     file(MAKE_DIRECTORY ${R3D_TEST_OUTPUT})
     add_test(NAME r3d_models
              COMMAND r3d_test_models ${CMAKE_CURRENT_SOURCE_DIR}/tests/assets ${R3D_TEST_OUTPUT} 1000 ${R3D_TEST_IQM})
+
+    add_executable(r3d_test_effects tests/test_effects.c)
+    target_link_libraries(r3d_test_effects PRIVATE r3d_model)
+    add_test(NAME r3d_effects COMMAND r3d_test_effects ${R3D_TEST_OUTPUT})
 endif()

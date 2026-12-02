@@ -15,11 +15,40 @@ typedef struct {
     const r3_texture *texture, *lightmap;
     int attribute_count;
     int stencil_mode;
+    r3_blend blend;
+    int alpha_cut;
+    int opacity; /* 0..256 */
 } raster_state;
 
 static const uint16_t white_texel = 0xFFFF, black_texel = 0x0000;
-static const r3_texture white_texture = { &white_texel, 0, 0 };
-static const r3_texture black_texture = { &black_texel, 0, 0 };
+static const r3_texture white_texture = { &white_texel, 0, 0, NULL };
+static const r3_texture black_texture = { &black_texel, 0, 0, NULL };
+
+/* 0..255 -> 0..256, so that 255 means "all of it" in a >> 8 multiply */
+static int unit_256(int value) { return value + (value >> 7); }
+
+/* 4x4 ordered dither thresholds (0..255). Blending in 565 truncates every channel; with 5-bit red and blue and a
+   6-bit green, many faint layers (smoke) would lose more red and blue than green and drift to green. Rounding
+   against a threshold that changes per pixel - and, through ctx->blend_phase, per layer, so a pixel stacked
+   sixteen times meets all sixteen - is unbiased, so the colour converges where it should. */
+static const uint8_t dither[4][4] = {
+    { 8, 136, 40, 168 }, { 200, 72, 232, 104 }, { 56, 184, 24, 152 }, { 248, 120, 216, 88 }
+};
+
+static uint16_t blend_pixel(uint16_t source, uint16_t target, int a, r3_blend mode, int bias)
+{
+    int sr = source >> 11, sg = (source >> 5) & 63, sb = source & 31;
+    int dr = target >> 11, dg = (target >> 5) & 63, db = target & 31;
+    if (mode == R3_BLEND_ADD) {
+        dr += (sr * a + bias) >> 8; dg += (sg * a + bias) >> 8; db += (sb * a + bias) >> 8;
+        if (dr > 31) dr = 31;
+        if (dg > 63) dg = 63;
+        if (db > 31) db = 31;
+    } else {
+        dr += ((sr - dr) * a + bias) >> 8; dg += ((sg - dg) * a + bias) >> 8; db += ((sb - db) * a + bias) >> 8;
+    }
+    return (uint16_t)((dr << 11) | (dg << 5) | db);
+}
 
 r3_vec3 r3_vec3_make(float x, float y, float z) { r3_vec3 v = { x, y, z }; return v; }
 static r3_vec3 add(r3_vec3 a, r3_vec3 b) { return r3_vec3_make(a.x + b.x, a.y + b.y, a.z + b.z); }
@@ -287,6 +316,15 @@ static void shaded_span(r3_context *ctx, int y, int x_begin, int x_end,
     uint16_t *color = ctx->color + offset;
     uint16_t *depth = ctx->depth + offset;
 
+    const uint8_t *alpha = rs->texture->alpha;
+    const r3_blend blend = rs->blend;
+    const int alpha_cut = rs->alpha_cut, opacity = rs->opacity;
+    const int plain = blend == R3_BLEND_OPAQUE && (alpha_cut == 0 || !alpha);
+    const uint32_t phase = ctx->blend_phase;
+    const uint8_t *dither_row = dither[(y + (int)(phase >> 2)) & 3];
+    const int dither_x = x_begin + (int)phase;
+    const uint16_t *span_start = color;
+
     float w = 1.0f / inv_w;
     int32_t u = (int32_t)(u_over_w * w * FIXED_ONE), v = (int32_t)(v_over_w * w * FIXED_ONE);
     int32_t lu = (int32_t)(lu_over_w * w * FIXED_ONE), lv = (int32_t)(lv_over_w * w * FIXED_ONE);
@@ -310,30 +348,62 @@ static void shaded_span(r3_context *ctx, int y, int x_begin, int x_end,
             u_step = (u_next - u) / n; v_step = (v_next - v) / n;
             lu_step = (lu_next - lu) / n; lv_step = (lv_next - lv) / n;
         }
-        for (int i = 0; i < n; i++) {
-            uint16_t z = (uint16_t)(depth_value >> DEPTH_SHIFT);
-            if (z > *depth) {
-                *depth = z;
-                uint16_t texel = texels[((((uint32_t)v >> 16) & texture_v_mask) << texture_width_bits) |
-                                        (((uint32_t)u >> 16) & texture_u_mask)];
-                uint16_t lumel = lumels[((((uint32_t)lv >> 16) & lightmap_v_mask) << lightmap_width_bits) |
-                                        (((uint32_t)lu >> 16) & lightmap_u_mask)];
-                int light_r = ((lumel >> 8) & 0xF8) + (r >> 16);
-                int light_g = ((lumel >> 3) & 0xFC) + (g >> 16);
-                int light_b = ((lumel << 3) & 0xF8) + (b >> 16);
-                light_r &= ~(light_r >> 31); light_g &= ~(light_g >> 31); light_b &= ~(light_b >> 31);
-                if (light_r > 255) light_r = 255;
-                if (light_g > 255) light_g = 255;
-                if (light_b > 255) light_b = 255;
-                *color = (uint16_t)(((((texel >> 11) * light_r) >> 8) << 11) |
-                                    (((((texel >> 5) & 63) * light_g) >> 8) << 5) |
-                                    (((texel & 31) * light_b) >> 8));
+#define TEXEL_INDEX ((((uint32_t)v >> 16) & texture_v_mask) << texture_width_bits | (((uint32_t)u >> 16) & texture_u_mask))
+#define LIT(texel)                                                                                                   \
+    do {                                                                                                             \
+        uint16_t lumel = lumels[((((uint32_t)lv >> 16) & lightmap_v_mask) << lightmap_width_bits) |                  \
+                                (((uint32_t)lu >> 16) & lightmap_u_mask)];                                           \
+        int light_r = ((lumel >> 8) & 0xF8) + (r >> 16);                                                             \
+        int light_g = ((lumel >> 3) & 0xFC) + (g >> 16);                                                             \
+        int light_b = ((lumel << 3) & 0xF8) + (b >> 16);                                                             \
+        light_r &= ~(light_r >> 31); light_g &= ~(light_g >> 31); light_b &= ~(light_b >> 31);                       \
+        if (light_r > 255) light_r = 255;                                                                            \
+        if (light_g > 255) light_g = 255;                                                                            \
+        if (light_b > 255) light_b = 255;                                                                            \
+        lit = (uint16_t)(((((texel >> 11) * light_r) >> 8) << 11) | (((((texel >> 5) & 63) * light_g) >> 8) << 5) | \
+                         (((texel & 31) * light_b) >> 8));                                                           \
+    } while (0)
+        if (plain) {
+            for (int i = 0; i < n; i++) {
+                uint16_t z = (uint16_t)(depth_value >> DEPTH_SHIFT);
+                if (z > *depth) {
+                    *depth = z;
+                    uint16_t texel = texels[TEXEL_INDEX], lit;
+                    LIT(texel);
+                    *color = lit;
+                }
+                u += u_step; v += v_step; lu += lu_step; lv += lv_step;
+                r += r_step; g += g_step; b += b_step;
+                depth_value += (uint32_t)depth_step;
+                color++; depth++;
             }
-            u += u_step; v += v_step; lu += lu_step; lv += lv_step;
-            r += r_step; g += g_step; b += b_step;
-            depth_value += (uint32_t)depth_step;
-            color++; depth++;
+        } else {
+            /* alpha cut, ALPHA and ADD: the texel's alpha decides before anything is written */
+            for (int i = 0; i < n; i++) {
+                uint16_t z = (uint16_t)(depth_value >> DEPTH_SHIFT);
+                if (z > *depth) {
+                    uint32_t index = TEXEL_INDEX;
+                    int coverage = alpha ? alpha[index] : 255;
+                    if (coverage >= alpha_cut) {
+                        uint16_t texel = texels[index], lit;
+                        LIT(texel);
+                        if (blend == R3_BLEND_OPAQUE) {
+                            *depth = z;
+                            *color = lit;
+                        } else {
+                            *color = blend_pixel(lit, *color, (unit_256(coverage) * opacity) >> 8, blend,
+                                                 dither_row[(dither_x + (int)(color - span_start)) & 3]);
+                        }
+                    }
+                }
+                u += u_step; v += v_step; lu += lu_step; lv += lv_step;
+                r += r_step; g += g_step; b += b_step;
+                depth_value += (uint32_t)depth_step;
+                color++; depth++;
+            }
         }
+#undef LIT
+#undef TEXEL_INDEX
         u = u_next; v = v_next; lu = lu_next; lv = lv_next;
         remaining -= n;
     }
@@ -447,8 +517,13 @@ void r3_draw_mesh(r3_context *ctx, const r3_mesh *mesh, const r3_mat4 *model)
     raster_state rs = {
         mesh->texture ? mesh->texture : &white_texture,
         mesh->lightmap ? mesh->lightmap : &black_texture,
-        ATTR_COUNT, 0
+        ATTR_COUNT, 0,
+        mesh->blend, mesh->alpha_cut, 256 - unit_256(mesh->transparency)
     };
+    if (mesh->blend != R3_BLEND_OPAQUE) {
+        if (rs.opacity == 0) return;
+        ctx->blend_phase++;
+    }
     float texture_width = (float)(1 << rs.texture->width_bits), texture_height = (float)(1 << rs.texture->height_bits);
     float lightmap_width = (float)(1 << rs.lightmap->width_bits), lightmap_height = (float)(1 << rs.lightmap->height_bits);
 
@@ -515,7 +590,7 @@ void r3_draw_shadow_volume(r3_context *ctx, const r3_mesh *mesh, const r3_mat4 *
         to_clip(ctx, add(world, scale(away, extrusion)), &scratch[i * 2 + 1]);
     }
 
-    raster_state rs = { &white_texture, &black_texture, 1, 1 };
+    raster_state rs = { &white_texture, &black_texture, 1, 1, R3_BLEND_OPAQUE, 0, 256 };
     for (int t = 0; t < mesh->triangle_count; t++) {
         if (!triangle_faces_light(mesh, t, local_light, is_point)) continue;
         const uint16_t *idx = &mesh->indices[t * 3];
@@ -541,5 +616,75 @@ void r3_apply_shadows(r3_context *ctx)
         uint16_t c = color[i];
         color[i] = (uint16_t)(((((c >> 11) * k) >> 8) << 11) | (((((c >> 5) & 63) * k) >> 8) << 5) | (((c & 31) * k) >> 8));
         stencil[i] = 0;
+    }
+}
+
+void r3_draw_sprites(r3_context *ctx, const r3_sprite *sprites, int count, const r3_texture *texture, r3_blend blend,
+                     uint8_t alpha_cut)
+{
+    const r3_texture *t = texture ? texture : &white_texture;
+    const uint16_t *texels = t->texels;
+    const uint8_t *alpha = t->alpha;
+    const uint32_t width_bits = t->width_bits;
+    const int texture_width = 1 << t->width_bits, texture_height = 1 << t->height_bits;
+    for (int s = 0; s < count; s++) {
+        const r3_sprite *sprite = &sprites[s];
+        if (blend != R3_BLEND_OPAQUE && sprite->a == 0) continue;
+        r3_vec3 view = transform_point(&ctx->view, sprite->position);
+        float w = -view.z;
+        if (!(w >= ctx->near_plane)) continue; /* behind the camera, or NaN */
+        float inv_w = 1.0f / w;
+        float center_x = ctx->half_width + view.x * ctx->projection_x * inv_w * ctx->half_width;
+        float center_y = ctx->half_height - view.y * ctx->projection_y * inv_w * ctx->half_height;
+        float half = 0.5f * sprite->size * ctx->projection_y * inv_w * ctx->half_height;
+        /* an infinite size or centre would turn the texture step into inf * 0 = NaN */
+        if (!(half > 0.0f) || !isfinite(half) || !isfinite(center_x) || !isfinite(center_y)) continue;
+        float left = center_x - half, right = center_x + half, top = center_y - half, bottom = center_y + half;
+        if (!(right > 0.0f && bottom > 0.0f && left < (float)ctx->width && top < (float)ctx->height)) continue;
+        /* clamp in float first: a huge sprite must not overflow the int conversion */
+        int x_begin = (int)ceilf((left < 0.0f ? 0.0f : left) - 0.5f);
+        int x_end = (int)ceilf((right > (float)ctx->width ? (float)ctx->width : right) - 0.5f);
+        int y_begin = (int)ceilf((top < 0.0f ? 0.0f : top) - 0.5f);
+        int y_end = (int)ceilf((bottom > (float)ctx->height ? (float)ctx->height : bottom) - 0.5f);
+        x_begin = clamp_int(x_begin, 0, ctx->width); x_end = clamp_int(x_end, 0, ctx->width);
+        y_begin = clamp_int(y_begin, 0, ctx->height); y_end = clamp_int(y_end, 0, ctx->height);
+        if (x_begin >= x_end || y_begin >= y_end) continue;
+
+        uint16_t z = (uint16_t)((uint32_t)(inv_w * ctx->depth_scale) >> DEPTH_SHIFT);
+        const uint32_t phase = ctx->blend_phase++;
+        float texels_x = (float)texture_width / (2.0f * half), texels_y = (float)texture_height / (2.0f * half);
+        if (texels_x > (float)texture_width) texels_x = (float)texture_width; /* smaller than a pixel */
+        if (texels_y > (float)texture_height) texels_y = (float)texture_height;
+        int32_t u_step = (int32_t)(texels_x * FIXED_ONE);
+        int32_t u_start = (int32_t)(((float)x_begin + 0.5f - left) * texels_x * FIXED_ONE);
+        int tint_r = unit_256(sprite->r), tint_g = unit_256(sprite->g), tint_b = unit_256(sprite->b);
+        int opacity = unit_256(sprite->a);
+
+        for (int y = y_begin; y < y_end; y++) {
+            int row = (int)(((float)y + 0.5f - top) * texels_y);
+            row = clamp_int(row, 0, texture_height - 1);
+            uint16_t *color = ctx->color + y * ctx->width + x_begin;
+            uint16_t *depth = ctx->depth + y * ctx->width + x_begin;
+            const uint8_t *dither_row = dither[(y + (int)(phase >> 2)) & 3];
+            int32_t u = u_start;
+            for (int x = x_begin; x < x_end; x++, u += u_step, color++, depth++) {
+                if (z <= *depth) continue;
+                int column = clamp_int(u >> 16, 0, texture_width - 1);
+                uint32_t index = (uint32_t)row << width_bits | (uint32_t)column;
+                int coverage = alpha ? alpha[index] : 255;
+                if (coverage < alpha_cut) continue;
+                uint16_t texel = texels[index];
+                uint16_t tinted = (uint16_t)(((((texel >> 11) * tint_r) >> 8) << 11) |
+                                             (((((texel >> 5) & 63) * tint_g) >> 8) << 5) |
+                                             (((texel & 31) * tint_b) >> 8));
+                if (blend == R3_BLEND_OPAQUE) {
+                    *depth = z;
+                    *color = tinted;
+                } else {
+                    *color = blend_pixel(tinted, *color, (unit_256(coverage) * opacity) >> 8, blend,
+                                         dither_row[(x + (int)phase) & 3]);
+                }
+            }
+        }
     }
 }
