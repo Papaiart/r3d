@@ -1,4 +1,8 @@
 /*
+ * R3D render engine - https://github.com/Papaiart/r3d
+ * Copyright (c) 2026 PapaiArt. SPDX-License-Identifier: BSD-2-Clause (see LICENSE)
+ */
+/*
  * Tests for the immediate-mode UI: glyph pixels, clipping, mouse and keyboard / pad behaviour of every widget,
  * and a screenshot (ui_menu.bmp, ui_font.bmp) to read.
  *

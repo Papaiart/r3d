@@ -10,7 +10,8 @@ project(R3D
 # e.g. a git submodule: add_subdirectory(r3d), then link r3d::r3d (and r3d::model for the loaders).
 
 option(R3D_BUILD_DEMO "Build r3d_demo, the benchmark scene" ${PROJECT_IS_TOP_LEVEL})
-option(R3D_BUILD_TESTS "Build r3d_test_models and register it with CTest" ${PROJECT_IS_TOP_LEVEL})
+option(R3D_BUILD_TESTS "Build the test programs and register them with CTest" ${PROJECT_IS_TOP_LEVEL})
+option(R3D_BUILD_EXAMPLES "Build r3d_showcase, which renders the README pictures" ${PROJECT_IS_TOP_LEVEL})
 set(R3D_TEST_IQM "" CACHE FILEPATH
     "Optional real IQM file (mrfixit.iqm from github.com/lsalzman/iqm, demo/) the tests check the IQM conventions against")
 
@@ -49,6 +50,12 @@ if(R3D_BUILD_DEMO)
     add_executable(r3d_demo demo.c)
     target_link_libraries(r3d_demo PRIVATE r3d)
     r3d_warnings(r3d_demo)
+endif()
+
+if(R3D_BUILD_EXAMPLES)
+    add_executable(r3d_showcase examples/showcase.c)
+    target_link_libraries(r3d_showcase PRIVATE r3d_model)
+    r3d_warnings(r3d_showcase)
 endif()
 
 if(R3D_BUILD_TESTS)

@@ -1,3 +1,7 @@
+/*
+ * R3D render engine - https://github.com/Papaiart/r3d
+ * Copyright (c) 2026 PapaiArt. SPDX-License-Identifier: BSD-2-Clause (see LICENSE)
+ */
 #ifndef R3D_MODEL_H
 #define R3D_MODEL_H
 
@@ -61,6 +65,8 @@ typedef struct {
     r3_texture_resolver resolve_texture; /* optional */
     void *user;
     float scale;      /* engine units per file unit; 0 = 1 (OBJ, IQM) or 1/32 (MAP) */
+    float subdivide;  /* MAP: cut faces into cells this many map units wide, so per-vertex lighting has
+                         vertices to work with (64 is a good start); 0 = whole faces */
     r3_axis up_axis;
     char error[128];  /* out: why loading failed */
 } r3_load_params;

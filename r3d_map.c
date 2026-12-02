@@ -1,3 +1,7 @@
+/*
+ * R3D render engine - https://github.com/Papaiart/r3d
+ * Copyright (c) 2026 PapaiArt. SPDX-License-Identifier: BSD-2-Clause (see LICENSE)
+ */
 #include "r3d_model_internal.h"
 #include <math.h>
 #include <stdlib.h>
@@ -28,7 +32,8 @@ typedef struct {
     int failed;
     map_face *faces;
     int face_count;
-    double (*windings)[MAX_WINDING][3]; /* two scratch polygons for the clip */
+    double (*windings)[MAX_WINDING][3]; /* scratch polygons: two for the brush clip, two for the cells */
+    double subdivide;
     r3_vertex *vertices;      size_t vertex_count, vertex_capacity;
     map_polygon *polygons;    size_t polygon_count, polygon_capacity;
     polygon_key *keys;        size_t key_capacity;
@@ -320,6 +325,54 @@ static int add_polygon(map_state *s, const map_face *face, double (*points)[3], 
     return 1;
 }
 
+/* Cuts a face polygon along a world-aligned grid (in the two axes the face spreads over most), so faces of
+   neighbouring brushes on one plane are cut along the same lines. Neighbouring cells compute their shared
+   points from the same edge and the same grid line, so they meet exactly: no cracks inside a face. */
+static void add_cells(map_state *s, const map_face *face, double (*points)[3], int count)
+{
+    double step = s->subdivide;
+    if (step <= 0.0 || count + 4 > MAX_WINDING) { add_polygon(s, face, points, count); return; }
+    int major = 0;
+    for (int k = 1; k < 3; k++) if (fabs(face->normal[k]) > fabs(face->normal[major])) major = k;
+    int a = (major + 1) % 3, b = (major + 2) % 3;
+    double low_a = points[0][a], high_a = low_a, low_b = points[0][b], high_b = low_b;
+    for (int i = 1; i < count; i++) {
+        if (points[i][a] < low_a) low_a = points[i][a];
+        if (points[i][a] > high_a) high_a = points[i][a];
+        if (points[i][b] < low_b) low_b = points[i][b];
+        if (points[i][b] > high_b) high_b = points[i][b];
+    }
+    double first_a = floor(low_a / step), last_a = ceil(high_a / step), first_b = floor(low_b / step), last_b = ceil(high_b / step);
+    if ((last_a - first_a) * (last_b - first_b) > 65536.0) { add_polygon(s, face, points, count); return; } /* absurd sizes */
+    double (*one)[3] = s->windings[2], (*two)[3] = s->windings[3];
+    for (double i = first_a; i < last_a; i += 1.0)
+        for (double j = first_b; j < last_b; j += 1.0) {
+            double planes[4][4] = { { 0 } }; /* normal xyz, distance: keep dot(n, p) <= d */
+            planes[0][a] = -1.0; planes[0][3] = -i * step;
+            planes[1][a] = 1.0;  planes[1][3] = (i + 1.0) * step;
+            planes[2][b] = -1.0; planes[2][3] = -j * step;
+            planes[3][b] = 1.0;  planes[3][3] = (j + 1.0) * step;
+            int n = count;
+            double (*from)[3] = points;
+            for (int p = 0; p < 4 && n >= 3; p++) {
+                double (*to)[3] = from == one ? two : one;
+                n = clip(from, n, to, planes[p], planes[p][3]);
+                from = to;
+            }
+            if (n < 3) continue;
+            /* a polygon that only touches this cell along a grid line leaves a flat sliver: skip it */
+            double area[3] = { 0.0, 0.0, 0.0 };
+            for (int k = 0; k < n; k++) {
+                const double *p = from[k], *q = from[(k + 1) % n];
+                area[0] += (p[1] - q[1]) * (p[2] + q[2]);
+                area[1] += (p[2] - q[2]) * (p[0] + q[0]);
+                area[2] += (p[0] - q[0]) * (p[1] + q[1]);
+            }
+            if (fabs(area[major]) < 1e-6 * step * step) continue;
+            if (!add_polygon(s, face, from, n)) return;
+        }
+}
+
 static void build_brush(map_state *s)
 {
     double (*windings)[MAX_WINDING][3] = s->windings;
@@ -362,7 +415,7 @@ static void build_brush(map_state *s)
             count = clip(polygon, count, target, other->normal, other->distance);
             polygon = target;
         }
-        if (count >= 3) add_polygon(s, face, polygon, count);
+        if (count >= 3) add_cells(s, face, polygon, count);
     }
 }
 
@@ -520,7 +573,8 @@ int r3_load_map(r3_map *map, const char *text, size_t size, r3_load_params *para
     s.axis = params->up_axis == R3_AXIS_DEFAULT ? R3_AXIS_Z_UP : params->up_axis;
     s.scale = params->scale > 0.0f ? params->scale : 1.0f / 32.0f;
     s.faces = (map_face *)R3D_REALLOC(NULL, MAX_BRUSH_FACES * sizeof(map_face));
-    s.windings = (double (*)[MAX_WINDING][3])R3D_REALLOC(NULL, 2 * sizeof *s.windings);
+    s.windings = (double (*)[MAX_WINDING][3])R3D_REALLOC(NULL, 4 * sizeof *s.windings);
+    s.subdivide = params->subdivide > 0.0f ? params->subdivide : 0.0;
     if (!s.faces || !s.windings) {
         R3D_FREE(s.faces);
         R3D_FREE(s.windings);

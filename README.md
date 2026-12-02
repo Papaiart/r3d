@@ -1,51 +1,64 @@
 # R3D
 
-A portable software rasterizer in C99: perspective-correct textured triangles with lightmaps, per-vertex
-lighting (8 directional or point lights) with normal mapping on top, a 16-bit depth buffer, stencil shadow
-volumes, alpha cut, translucent and additive blending, sprites, particle emitters and an immediate-mode UI with
-a built-in font, drawn into an RGB565 buffer the caller owns. The renderer allocates nothing and does no I/O, so it runs from desktop PCs
-to microcontrollers and old consoles ([docs/platforms.md](docs/platforms.md)).
+**A small, portable software renderer in C99** by [PapaiArt](https://github.com/Papaiart).
 
-Beside it, optional loaders for **Wavefront OBJ + MTL**, **Quake `.map`** brushes and **IQM** models with
-skeletal animation ([r3d_model.h](r3d_model.h)).
+![A level loaded from a Quake .map: normal-mapped brick walls and floor, an alpha-cut grate, glass, a lit
+OBJ model, fire, smoke and sparks](docs/images/hero.png)
 
-It started inside [PapaiArt-Tools](https://github.com/Papaiart/PapaiArt-Tools) and was split out so any
-project can take it as a submodule.
+*A level loaded from a Quake `.map` file, drawn by R3D at 480 x 270 in RGB565 (shown at 2x): normal-mapped
+walls and floor, an alpha-cut grate, a glass pane, Blender's Suzanne from an OBJ, a crate, fire, smoke and
+sparks. One frame takes about 8 ms on one core of a desktop CPU. Rendered by [examples/showcase.c](examples/showcase.c).*
 
-## Files
+R3D draws into a 16-bit colour buffer that you own and copy to the screen however your platform does it. It
+allocates nothing, does no I/O and needs only the C standard library, so the same code runs on a PC, in a
+browser, on a handheld, a microcontroller with an FPU or a homebrew console ([docs/platforms.md](docs/platforms.md)).
 
-| File | What it is |
+## Features
+
+- Perspective-correct textured triangles, a 16-bit depth buffer, near and frustum clipping
+- Per-vertex lighting: ambient plus up to 8 directional or point lights, and lightmaps on top
+- Normal maps that ride on the vertex lighting: plain Lambert per pixel for one light, for two multiplies and an add
+- Stencil shadow volumes
+- Alpha cut, translucent and additive blending, with dithered rounding so stacked layers keep their colour in 565
+- Camera-facing sprites and allocation-free particle emitters (fire, smoke, sparks, dust)
+- An immediate-mode UI: panels, buttons, checkboxes, sliders, progress bars and HUD text in a built-in font,
+  driven by mouse or by keyboard and gamepad
+- Optional loaders: **Wavefront OBJ + MTL**, **Quake `.map`** (Quake, Quake 2/3, Valve 220) and **IQM** with
+  skeletal animation; endian- and alignment-safe, and fuzzed
+
+| Normal maps on the vertex lighting | The UI, driven with a gamepad |
 |---|---|
-| `r3d.h`, `r3d.c` | The renderer (`r3d::r3d`) |
-| `r3d_particles.h`, `r3d_particles.c` | Particle emitters drawn as sprites (part of `r3d::r3d`, allocation-free) |
-| `r3d_ui.h`, `r3d_ui.c`, `r3d_font.h` | Immediate-mode UI and its 5x8 font (part of `r3d::r3d`, allocation-free); `tools/make_font.py` holds the glyph art and writes `r3d_font.h` |
-| `r3d_model.h`, `r3d_model.c`, `r3d_obj.c`, `r3d_map.c`, `r3d_iqm.c` | The loaders and skinning (`r3d::model`); `r3d_model_internal.h` is private to them |
-| `demo.c` | A benchmark scene: a lightmapped floor, two cubes, shadow volumes; prints ms/frame |
-| `tests/test_models.c` | Loader tests, renders and fuzzing; `tests/assets` holds the real exporter files they use |
-| `tests/test_effects.c` | Blending, sprite and particle tests with hand-worked pixel values, and a scene render |
-| `tests/test_lighting.c` | Normal mapping against plain Lambert, tangents, the converters, a brick wall render |
-| `tests/test_ui.c` | Glyph pixels, clipping, every widget by mouse and by keys, menu and font screenshots |
+| ![The same brick wall without and with normal maps](docs/images/normal_maps.png) | ![A pause menu with buttons, checkboxes, sliders and a progress bar over the scene](docs/images/ui.png) |
 
-No build system is needed: the files can be dropped into any project. CMake is there for convenience.
+## Getting started
 
-## Build
+The sources can be dropped into any project: add the `.c` files you need and include the headers. CMake is there
+for convenience:
 
 ```bash
 cmake -S . -B build
 cmake --build build --config Release
 ctest --test-dir build -C Release --output-on-failure
+build/Release/r3d_showcase . build      # renders the pictures above into build/
 ```
 
-The test writes BMP renders to `build/test_output`. To check the IQM conventions against a file the real
-exporter wrote, download `mrfixit.iqm` from the [IQM repository](https://github.com/lsalzman/iqm/tree/master/demo)
-and configure with `-DR3D_TEST_IQM=path/to/mrfixit.iqm`.
-
-As a submodule:
+As a git submodule of your project:
 
 ```cmake
 add_subdirectory(r3d)
-target_link_libraries(my_game PRIVATE r3d::model)   # or r3d::r3d for the renderer alone
+target_link_libraries(my_game PRIVATE r3d::model)   # renderer, UI, particles and loaders
+# or r3d::r3d for everything but the loaders (no allocation anywhere)
 ```
+
+| Files | What they are |
+|---|---|
+| `r3d.h`, `r3d.c` | The renderer |
+| `r3d_particles.h`, `r3d_particles.c` | Particle emitters drawn as sprites |
+| `r3d_ui.h`, `r3d_ui.c`, `r3d_font.h` | The UI and its 5x8 font (`tools/make_font.py` holds the glyph art and writes `r3d_font.h`) |
+| `r3d_model.h`, `r3d_model.c`, `r3d_obj.c`, `r3d_map.c`, `r3d_iqm.c` | Loaders and skinning (`r3d_model_internal.h` is private to them) |
+| `demo.c` | A benchmark: a lightmapped floor, two cubes and their shadows; prints ms per frame |
+| `examples/showcase.c` | The scene in the pictures |
+| `tests/` | Four test programs, run by `ctest`; `tests/assets` holds the exporter files they check against |
 
 ## Drawing
 
@@ -56,11 +69,14 @@ static r3_clip_vertex scratch[4096];               /* at least the largest mesh'
 
 r3_context ctx;
 r3_init(&ctx, 320, 240, color, depth, stencil, scratch, 4096);
-r3_set_camera(&ctx, &view, 1.0f, 0.1f);
+r3_set_camera(&ctx, &view, 1.0f, 0.1f);            /* view matrix, vertical field of view, near plane */
 r3_clear(&ctx, r3_rgb565(20, 24, 34));
 r3_draw_mesh(&ctx, &mesh, &model_matrix);
 /* then copy `color` to the screen */
 ```
+
+A frame is drawn in this order: opaque and alpha-cut meshes, shadow volumes and `r3_apply_shadows`, then
+everything see-through (translucent meshes from far to near, particles), then the UI.
 
 ## Transparency
 
@@ -73,10 +89,8 @@ A texture may carry an alpha byte per texel (`r3_texture.alpha`, 255 = solid); a
 | `blend = R3_BLEND_ADD` | `pixel + colour * a`, saturating: fire, sparks, glows, lasers |
 | `transparency` | Fades an ALPHA or ADD mesh as a whole: 0 = the texture's own alpha, 255 = invisible |
 
-All three are zero by default, so existing meshes draw as before. ALPHA and ADD are depth tested but write no
-depth, so the frame goes: opaque and alpha-cut meshes, shadows (`r3_apply_shadows`), then the translucent ones,
-ALPHA ones from far to near. Blending rounds against an ordered dither that moves with every translucent draw,
-so faint layers stacked on one another keep their colour in 565 instead of drifting to green.
+All of them are zero by default, so a mesh is opaque unless it says otherwise. ALPHA and ADD meshes are depth
+tested but write no depth.
 
 ## Lightmaps
 
@@ -87,10 +101,10 @@ Bake it in any tool and hand it over as an `r3_texture`.
 ## Normal maps
 
 Normal mapping rides on the per-vertex lighting instead of replacing it. Each vertex splits its light into the
-ambient part and the diffuse part and works out where the diffuse light comes from in the surface's own frame;
-each pixel then scales the diffuse part by `n . L / L.z` for its normal - two multiplies and an add. A flat
-normal map gives exactly the unmapped picture, one light (or several of one colour) gives plain Lambert per
-pixel, and meshes without a normal map draw as before, at the same speed.
+ambient and the diffuse part and works out where the diffuse light comes from in the surface's own frame; each
+pixel then scales the diffuse part by `n . L / L.z` for its normal. A flat normal map gives exactly the unmapped
+picture, and meshes without a normal map draw as before, at the same speed; a normal-mapped mesh costs about
+1.6 times a plain one per pixel.
 
 ```c
 static int8_t xyz[64 * 64 * 3];
@@ -103,16 +117,43 @@ mesh.tangents = tangents;
 ```
 
 The normal map is read with the texture's coordinates, at its own size. Its y axis points to the top of the
-image (OpenGL / Blender convention); `r3_normal_map_from_rgb(..., green_down = 1)` takes DirectX-style maps.
-Mirrored UVs are handled (`w = -1` in the tangent). The loaders build tangents themselves for every material the
-resolver gives a `normal_map` (OBJ hands it `map_Bump` / `bump` / `norm` as `normal_file`), and IQM instances
-turn them with the bones. A normal-mapped mesh costs about 1.6 times a plain one per pixel.
+image (the OpenGL / Blender convention); `r3_normal_map_from_rgb(..., green_down = 1)` takes DirectX-style maps.
+Mirrored UVs are handled.
+
+## Sprites and particles
+
+`r3_draw_sprites` draws camera-facing squares (position, size, tint, opacity) with any blend mode. On top of it,
+`r3d_particles.h` simulates emitters - rate or bursts, a start box and a launch cone, speed and life ranges,
+gravity, drag, size, colour and alpha from birth to death - in arrays the caller provides:
+
+```c
+static uint16_t disc_texels[32 * 32];
+static uint8_t disc_alpha[32 * 32];
+static r3_particle particles[300];
+static r3_sprite sprites[300];
+r3_texture disc;
+r3_particle_disc(&disc, disc_texels, disc_alpha, 5, 0.0f);   /* a soft white dot */
+
+r3_emitter_desc fire = { 0 };
+fire.rate = 180;  fire.direction = r3_vec3_make(0, 1, 0);  fire.spread = 0.35f;
+fire.speed_min = 0.8f;  fire.speed_max = 1.6f;  fire.life_min = 0.5f;  fire.life_max = 1.0f;
+fire.size_start = 0.45f;  fire.size_end = 0.08f;  fire.alpha_start = 1;  fire.alpha_end = 0;
+fire.color_start = r3_vec3_make(1, 0.85f, 0.35f);  fire.color_end = r3_vec3_make(1, 0.2f, 0);
+fire.texture = &disc;  fire.blend = R3_BLEND_ADD;
+
+r3_emitter emitter;
+r3_emitter_init(&emitter, &fire, particles, sprites, 300, 1234);
+/* each frame */
+r3_emitter_update(&emitter, dt);
+r3_emitter_draw(&ctx, &emitter);   /* ALPHA emitters are sorted far to near here */
+```
+
+Particles are unlit: their colour is their tint. The same seed and time steps give the same particles.
 
 ## UI
 
-`r3d_ui.h` is an immediate-mode UI drawn after the 3D scene: panels, labels, buttons, checkboxes, sliders,
-progress bars, separators and free HUD text, in a built-in 5x8 font at any integer scale. Widgets are called
-every frame and answer at once; nothing is allocated.
+`r3d_ui.h` is an immediate-mode UI drawn after the 3D scene. Widgets are called every frame and answer at once;
+nothing is allocated.
 
 ```c
 r3_ui ui;
@@ -130,44 +171,14 @@ r3_ui_end(&ui);
 
 The mouse clicks on release (press and release on the same widget); keys and gamepads move a focus with up and
 down, press with activate and change sliders and checkboxes with left and right. Widgets are known by their
-label; `"Play##2"` shows "Play" but is a different button from `"Play##1"`. Colours, padding and panel
+label: `"Play##2"` shows "Play" but is a different button from `"Play##1"`. Colours, padding and panel
 transparency are in `ui.style`.
-
-## Sprites and particles
-
-`r3_draw_sprites` draws camera-facing squares (position, size, tint, opacity) with any blend mode. On top of it,
-`r3d_particles.h` simulates emitters - rate or bursts, a start box and a launch cone, speed and life ranges,
-gravity, drag, size / colour / alpha from birth to death - in arrays the caller provides:
-
-```c
-static uint16_t disc_texels[32 * 32];
-static uint8_t disc_alpha[32 * 32];
-static r3_particle particles[300];
-static r3_sprite sprites[300];
-r3_texture disc;
-r3_particle_disc(&disc, disc_texels, disc_alpha, 5, 0.0f);   /* a soft white dot */
-
-r3_emitter_desc fire = { 0 };
-fire.rate = 180;  fire.position = r3_vec3_make(0, 0, 0);  fire.direction = r3_vec3_make(0, 1, 0);
-fire.spread = 0.35f;  fire.speed_min = 0.8f;  fire.speed_max = 1.6f;  fire.life_min = 0.5f;  fire.life_max = 1.0f;
-fire.size_start = 0.45f;  fire.size_end = 0.08f;  fire.alpha_start = 1;  fire.alpha_end = 0;
-fire.color_start = r3_vec3_make(1, 0.85f, 0.35f);  fire.color_end = r3_vec3_make(1, 0.2f, 0);
-fire.texture = &disc;  fire.blend = R3_BLEND_ADD;
-
-r3_emitter emitter;
-r3_emitter_init(&emitter, &fire, particles, sprites, 300, 1234);
-/* each frame */
-r3_emitter_update(&emitter, dt);
-r3_emitter_draw(&ctx, &emitter);   /* ALPHA emitters are sorted far to near here */
-```
-
-Particles are unlit: their colour is their tint. The same seed and time steps give the same particles.
 
 ## Loading models
 
-Every loader reads a memory buffer (no NUL terminator needed), reports failures in `r3_load_params.error`
-and returns geometry in engine space: Y up, counter-clockwise front faces, texture row 0 at the top.
-Textures come from a callback, once per material:
+Every loader reads a memory buffer, reports failures in `r3_load_params.error` and returns geometry in engine
+space: Y up, counter-clockwise front faces, texture row 0 at the top. Textures come from a callback, once per
+material, which may also choose the material's blending and normal map:
 
 ```c
 static const r3_texture *resolve(void *user, r3_material *material)
@@ -183,13 +194,14 @@ if (r3_load_obj(&model, obj_text, obj_size, mtl_text, mtl_size, &params)) {
 }
 ```
 
-- **OBJ**: one mesh per material, polygons fanned, negative indices, smooth normals where the file has none.
-  `d` / `Tr` below 1 make the material `R3_BLEND_ALPHA`; `map_d` is passed to the resolver as `alpha_file`.
-- **Quake `.map`** (`r3_load_map`): Quake, Quake 2/3 and Valve 220 face lines; brushes become polygons by plane
-  clipping, grouped per entity and material. `r3_map_value` / `r3_map_point` read entity keys; tool textures
-  (`clip`, `trigger`, `nodraw`...) are hidden, and textures named `{...` are alpha cut at 128 (the Half-Life
-  convention: give them an alpha from the resolver). One map unit is 1/32 of an engine unit unless `params.scale` says
-  otherwise.
+- **OBJ** (`r3_load_obj`): one mesh per material, polygons fanned, negative indices, smooth normals where the
+  file has none. `d` / `Tr` below 1 make a material translucent; `map_d` and `map_Bump` reach the resolver as
+  `alpha_file` and `normal_file`.
+- **Quake `.map`** (`r3_load_map`): brushes become polygons by plane clipping, grouped per entity and material;
+  `r3_map_value` and `r3_map_point` read the entities. Tool textures (`clip`, `trigger`, `nodraw`...) are hidden,
+  textures named `{...` are alpha cut (the Half-Life convention), and `params.subdivide` cuts faces into cells so
+  the vertex lighting has vertices to work with. One map unit is 1/32 of an engine unit unless `params.scale`
+  says otherwise.
 - **IQM** (`r3_load_iqm`): joints, animations, four influences per vertex. Each animated copy is an instance:
 
 ```c
@@ -203,6 +215,27 @@ r3_skin_apply(&hero);
 for (int i = 0; i < skin.model.mesh_count; i++) r3_draw_mesh(&ctx, &hero.meshes[i], &matrix);
 ```
 
-The resolver may change a material's `blend`, `alpha_cut` and `transparency`; every mesh of it follows.
-The loaders allocate through `R3D_REALLOC` / `R3D_FREE` (realloc/free by default); define both when compiling
-the loader files to use your own heap.
+The loaders allocate through `R3D_REALLOC` / `R3D_FREE` (`realloc` and `free` by default); define both when
+compiling the loader files to use your own heap. Binary input is read byte by byte, so files load the same on
+big-endian CPUs and on those that fault on unaligned access.
+
+## Tests
+
+`ctest` runs four programs: the loaders against real exporter files plus fuzzing, blending and particles,
+normal mapping against plain Lambert, and every UI widget by mouse and by keys. Their expected values are worked
+out by hand, not recorded from the renderer, and each test was checked by breaking the code it guards. To check
+the IQM conventions against the IQM project's own sample, download `mrfixit.iqm` from the
+[IQM repository](https://github.com/lsalzman/iqm/tree/master/demo) and configure with
+`-DR3D_TEST_IQM=path/to/mrfixit.iqm`.
+
+## License and credit
+
+R3D is free to use in any project, commercial or not, under the [BSD 2-Clause License](LICENSE). The one thing it
+asks in return is credit: keep the copyright notice with the source, and when you ship a program built with R3D,
+include this notice in its documentation, credits or other materials that come with it:
+
+```
+R3D render engine - Copyright (c) 2026 PapaiArt
+```
+
+The files in `tests/assets` come from other tools and are described in [tests/assets/README.md](tests/assets/README.md).

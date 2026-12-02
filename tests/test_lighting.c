@@ -1,4 +1,8 @@
 /*
+ * R3D render engine - https://github.com/Papaiart/r3d
+ * Copyright (c) 2026 PapaiArt. SPDX-License-Identifier: BSD-2-Clause (see LICENSE)
+ */
+/*
  * Tests for normal mapping on top of the per-vertex lighting.
  *
  *   test_lighting <output folder>

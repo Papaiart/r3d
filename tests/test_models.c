@@ -1,4 +1,8 @@
 /*
+ * R3D render engine - https://github.com/Papaiart/r3d
+ * Copyright (c) 2026 PapaiArt. SPDX-License-Identifier: BSD-2-Clause (see LICENSE)
+ */
+/*
  * Tests for the OBJ, Quake .map and IQM loaders and the skinning.
  *
  *   built by CMake as r3d_test_models and run by ctest; by hand:
@@ -443,6 +447,59 @@ static void test_map_room(const char *out)
     image_put_view(&im, 1);
     image_save(&im, out, "map_room.bmp");
     r3_map_free(&map);
+    free(text);
+}
+
+static double mesh_area(const r3_mesh *mesh)
+{
+    double total = 0.0;
+    for (int t = 0; t < mesh->triangle_count; t++) {
+        r3_vec3 a = mesh->vertices[mesh->indices[t * 3]].position, b = mesh->vertices[mesh->indices[t * 3 + 1]].position,
+                c = mesh->vertices[mesh->indices[t * 3 + 2]].position;
+        double e1[3] = { b.x - a.x, b.y - a.y, b.z - a.z }, e2[3] = { c.x - a.x, c.y - a.y, c.z - a.z };
+        double n[3] = { e1[1] * e2[2] - e1[2] * e2[1], e1[2] * e2[0] - e1[0] * e2[2], e1[0] * e2[1] - e1[1] * e2[0] };
+        total += 0.5 * sqrt(n[0] * n[0] + n[1] * n[1] + n[2] * n[2]);
+    }
+    return total;
+}
+
+/* Subdivided faces cover exactly the same surface, the same way round, with the same texture mapping. */
+static void test_map_subdivide(void)
+{
+    size_t size;
+    char *text = room_map(&size);
+    r3_load_params p = params_with_resolver();
+    r3_map whole, cut;
+    int ok = r3_load_map(&whole, text, size, &p);
+    p = params_with_resolver();
+    p.subdivide = 64.0f;
+    ok = ok && r3_load_map(&cut, text, size, &p);
+    CHECK(ok, "room map loads subdivided: %s", p.error);
+    if (ok) {
+        CHECK(cut.model.vertex_count > whole.model.vertex_count * 4, "more vertices (%d from %d)", cut.model.vertex_count,
+              whole.model.vertex_count);
+        int same_area = whole.model.mesh_count == cut.model.mesh_count;
+        for (int i = 0; same_area && i < cut.model.mesh_count; i++) {
+            double a = mesh_area(&whole.model.meshes[i]), b = mesh_area(&cut.model.meshes[i]);
+            same_area = fabs(a - b) <= 1e-4 * a;
+            if (!same_area) printf("  mesh %d: area %g whole, %g cut\n", i, a, b);
+        }
+        CHECK(same_area, "every material covers the same area");
+        int total, inverted = count_inverted(&cut.model, &total);
+        CHECK(inverted == 0, "cells keep the winding (%d of %d inverted)", inverted, total);
+        CHECK(vec_close(cut.model.bounds_min, whole.model.bounds_min, 1e-5f) && vec_close(cut.model.bounds_max, whole.model.bounds_max, 1e-5f),
+              "same bounds");
+        /* texture coordinates follow the same formula: the floor corner inside a cell grid still has u = v = 4 */
+        int floor = material_mesh(&cut.model, "floor/stone");
+        r3_vec3 up = r3_vec3_make(0, 1, 0);
+        const r3_vertex *corner = floor >= 0 ? find_vertex_facing(&cut.model.meshes[floor], r3_vec3_make(8.0f, 0.0f, 8.0f), &up) : NULL;
+        CHECK(corner && close_to(corner->u, 4.0f, 1e-5f) && close_to(corner->v, 4.0f, 1e-5f), "UVs unchanged by the cut");
+        const r3_vertex *inner = floor >= 0 ? find_vertex_facing(&cut.model.meshes[floor], r3_vec3_make(2.0f, 0.0f, -4.0f), &up) : NULL;
+        CHECK(inner && close_to(inner->u, 1.0f, 1e-5f) && close_to(inner->v, -2.0f, 1e-5f), "a grid point inside the floor (u %g v %g)",
+              inner ? inner->u : 0, inner ? inner->v : 0);
+        r3_map_free(&cut);
+    }
+    if (whole.model.memory) r3_map_free(&whole);
     free(text);
 }
 
@@ -921,6 +978,7 @@ int main(int argc, char **argv)
     test_map_trenchbroom(assets);
     test_map_quake_format();
     test_map_room(out);
+    test_map_subdivide();
     printf("IQM\n");
     test_iqm(out);
     if (argc > 4) test_iqm_file(argv[4], out);

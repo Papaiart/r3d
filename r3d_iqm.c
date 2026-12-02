@@ -1,3 +1,7 @@
+/*
+ * R3D render engine - https://github.com/Papaiart/r3d
+ * Copyright (c) 2026 PapaiArt. SPDX-License-Identifier: BSD-2-Clause (see LICENSE)
+ */
 #include "r3d_model_internal.h"
 #include <math.h>
 #include <string.h>
