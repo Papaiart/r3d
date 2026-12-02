@@ -1,0 +1,24 @@
+// Provenance: the six face lines below are "brush 1" of the initial map
+// TrenchBroom ships with its Neverball game profile
+// (TrenchBroom/games/Neverball/initial_neverball_map.map), copied verbatim.
+//
+// It is here as a MEASURING STICK, not as content: it is a plain axis-aligned
+// box written by the tool this exporter has to agree with, so the direction
+// rule can be read off a real file instead of assumed. The box spans
+// x = -64..64, y = -64..192, z = 64..80, which makes every outward normal
+// obvious, and every one of them comes out of
+//
+//     n = normalize(cross(p3 - p1, p2 - p1))
+//
+// The texture part of the lines is Quake3-format (offsets and scales, no
+// bracketed axes) because that is the format that profile uses; only the three
+// PLANE POINTS matter here, and those are identical in every .map dialect.
+// The Valve 220 texture syntax is pinned separately, in test_qmap_brush.cpp.
+{
+( -64 192 80 ) ( -64 -64 80 ) ( -64 -64 64 ) mtrl/invisible -64 0 0 0.5 1 0 0 0
+( -64 -64 64 ) ( -64 -64 80 ) ( 64 -64 80 ) mtrl/invisible 64 0 0 0.5 1 0 0 0
+( 64 192 64 ) ( -64 192 64 ) ( -64 -64 64 ) mtrl/turf-grey 0 0 0 0.5 0.5 0 0 0
+( 64 -64 80 ) ( -64 -64 80 ) ( -64 192 80 ) mtrl/turf-green-small 0 0 0 0.5 0.5 0 0 0
+( 64 192 80 ) ( -64 192 80 ) ( -64 192 64 ) mtrl/invisible 64 0 0 0.5 1 0 0 0
+( 64 192 64 ) ( 64 -64 64 ) ( 64 -64 80 ) mtrl/invisible -64 0 0 0.5 1 0 0 0
+}
