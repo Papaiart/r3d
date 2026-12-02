@@ -38,6 +38,10 @@ typedef struct {
     int texture_levels, normal_levels;
     mip_level texture_mips[R3_MAX_MIP_LEVELS + 1];
     uint32_t normal_offsets[R3_MAX_MIP_LEVELS + 1];
+    /* fog: amount = clamp(w * fog_scale + fog_offset, 0, 256), towards fog_target (spread, see spread565) */
+    int fogged;
+    uint32_t fog_target;
+    float fog_scale, fog_offset;
 } raster_state;
 
 /* the size of a side at a mip level: halves each level, down to 1 (bits 0) */
@@ -266,6 +270,46 @@ void r3_set_camera(r3_context *ctx, const r3_mat4 *view, float vertical_fov_radi
     ctx->depth_scale = near_plane * 65000.0f * (float)(1 << DEPTH_SHIFT);
 }
 
+void r3_set_fog(r3_context *ctx, uint16_t color, float start, float end)
+{
+    ctx->fog_color = color;
+    ctx->fog_start = start;
+    ctx->fog_end = end;
+}
+
+/* How much fog (0..256) at view depth w, as a line in w that fog_amount clamps. ADD draws fade to black, which
+   takes their light away, instead of to the fog colour. Sets fogged = 0 when fog is off. */
+/* RGB565 spread over 32 bits with room above every channel (green on top: 00000gggggg00000rrrrr000000bbbbb), so
+   one multiply scales all three at once */
+static uint32_t spread565(uint16_t c) { return ((uint32_t)c | (uint32_t)c << 16) & 0x07E0F81Fu; }
+
+static void fog_setup(const r3_context *ctx, r3_blend blend, int *fogged, uint32_t *fog_target, float *fog_scale,
+                      float *fog_offset)
+{
+    *fogged = ctx->fog_end > ctx->fog_start;
+    if (!*fogged) return;
+    *fog_target = spread565(blend == R3_BLEND_ADD ? 0 : ctx->fog_color);
+    *fog_scale = 256.0f / (ctx->fog_end - ctx->fog_start);
+    *fog_offset = -ctx->fog_start * *fog_scale;
+}
+
+static int32_t fog_amount(float w, float scale, float offset) /* 16.16, 0..256 */
+{
+    float amount = w * scale + offset;
+    amount = amount < 0.0f ? 0.0f : amount > 256.0f ? 256.0f : amount;
+    return (int32_t)(amount * FIXED_ONE);
+}
+
+/* The pixel moved amount / 256 (0..256) of the way to the fog, in 32 steps: the ordered dither threshold (0..255)
+   rounds the amount, so the steps blend into each other instead of showing as bands. Blending all three channels
+   in one spread multiply costs half of doing them one by one. */
+static uint16_t fog_pixel(uint16_t c, int amount, uint32_t fog_target, int threshold)
+{
+    uint32_t f = (uint32_t)(amount * 32 + threshold) >> 8; /* 0..32 */
+    uint32_t mixed = ((spread565(c) * (32 - f) + fog_target * f + 0x02008010u) >> 5) & 0x07E0F81Fu; /* + half, rounded */
+    return (uint16_t)(mixed | mixed >> 16);
+}
+
 void r3_clear(r3_context *ctx, uint16_t clear_color)
 {
     int count = ctx->width * ctx->height;
@@ -370,10 +414,11 @@ static void stencil_span(r3_context *ctx, int y, int x_begin, int x_end,
 #define R3_FORCE_INLINE static inline
 #endif
 
-/* Compiled twice, with mipped a constant: choosing a level per span makes the texture pointer and masks change
-   inside the span loop, and the pixel loops of textures without mip levels should not pay for that. */
+/* Compiled four times, with mipped and fogged constants: choosing a level per span makes the texture pointer and
+   masks change inside the span loop, and fog adds a step to every pixel; draws without them should not pay. */
 R3_FORCE_INLINE void shaded_span(r3_context *ctx, int y, int x_begin, int x_end, const float *base,
-                                 const float *dx, const float *dy, const raster_state *rs, const int mipped)
+                                 const float *dx, const float *dy, const raster_state *rs, const int mipped,
+                                 const int fogged)
 {
     float px = x_begin + 0.5f, py = y + 0.5f;
     float inv_w = base[ATTR_INV_W] + dx[ATTR_INV_W] * px + dy[ATTR_INV_W] * py;
@@ -464,6 +509,10 @@ R3_FORCE_INLINE void shaded_span(r3_context *ctx, int y, int x_begin, int x_end,
         down_v_step = dy[ATTR_V] * dx[ATTR_INV_W] - dx[ATTR_V] * dy[ATTR_INV_W];
     }
 
+    /* fog: exact at the ends of each span, a straight line between them, like the texture coordinates */
+    const uint32_t fog_target = rs->fog_target;
+    int32_t fog = fogged ? fog_amount(w, rs->fog_scale, rs->fog_offset) : 0, fog_step = 0;
+
     int remaining = x_end - x_begin;
     while (remaining > 0) {
         int n = remaining < R3_SPAN_LENGTH ? remaining : R3_SPAN_LENGTH;
@@ -520,6 +569,11 @@ R3_FORCE_INLINE void shaded_span(r3_context *ctx, int y, int x_begin, int x_end,
             u_step = (u_next - u) / n; v_step = (v_next - v) / n;
             lu_step = (lu_next - lu) / n; lv_step = (lv_next - lv) / n;
         }
+        int32_t fog_next = 0;
+        if (fogged) {
+            fog_next = fog_amount(w, rs->fog_scale, rs->fog_offset);
+            fog_step = (fog_next - fog) / n;
+        }
 #define TEXEL_INDEX ((((uint32_t)v >> 16) & texture_v_mask) << texture_width_bits | (((uint32_t)u >> 16) & texture_u_mask))
 #define LIT(texel, extra_r, extra_g, extra_b)                                                                         \
     do {                                                                                                             \
@@ -542,10 +596,13 @@ R3_FORCE_INLINE void shaded_span(r3_context *ctx, int y, int x_begin, int x_end,
                     *depth = z;
                     uint16_t texel = texels[TEXEL_INDEX], lit;
                     LIT(texel, 0, 0, 0);
+                    if (fogged)
+                        lit = fog_pixel(lit, fog >> 16, fog_target, dither_row[(dither_x + (int)(color - span_start)) & 3]);
                     *color = lit;
                 }
                 u += u_step; v += v_step; lu += lu_step; lv += lv_step;
                 r += r_step; g += g_step; b += b_step;
+                if (fogged) fog += fog_step;
                 depth_value += (uint32_t)depth_step;
                 color++; depth++;
             }
@@ -571,6 +628,9 @@ R3_FORCE_INLINE void shaded_span(r3_context *ctx, int y, int x_begin, int x_end,
                             extra_b = ((db >> 16) * tilt) >> 8;
                         }
                         LIT(texel, extra_r, extra_g, extra_b);
+                        if (fogged)
+                            lit = fog_pixel(lit, fog >> 16, fog_target,
+                                            dither_row[(dither_x + (int)(color - span_start)) & 3]);
                         if (blend == R3_BLEND_OPAQUE) {
                             *depth = z;
                             *color = lit;
@@ -583,6 +643,7 @@ R3_FORCE_INLINE void shaded_span(r3_context *ctx, int y, int x_begin, int x_end,
                 u += u_step; v += v_step; lu += lu_step; lv += lv_step;
                 r += r_step; g += g_step; b += b_step;
                 dr += dr_step; dg += dg_step; db += db_step; su += su_step; sv += sv_step;
+                if (fogged) fog += fog_step;
                 depth_value += (uint32_t)depth_step;
                 color++; depth++;
             }
@@ -590,21 +651,25 @@ R3_FORCE_INLINE void shaded_span(r3_context *ctx, int y, int x_begin, int x_end,
 #undef LIT
 #undef TEXEL_INDEX
         u = u_next; v = v_next; lu = lu_next; lv = lv_next;
+        fog = fog_next;
         remaining -= n;
     }
 }
 
-static void shaded_span_flat(r3_context *ctx, int y, int x_begin, int x_end, const float *base, const float *dx,
-                             const float *dy, const raster_state *rs)
-{
-    shaded_span(ctx, y, x_begin, x_end, base, dx, dy, rs, 0);
-}
+#define SHADED_SPAN_VARIANT(name, mipped, fogged)                                                                  \
+    static void name(r3_context *ctx, int y, int x_begin, int x_end, const float *base, const float *dx,          \
+                     const float *dy, const raster_state *rs)                                                    \
+    {                                                                                                            \
+        shaded_span(ctx, y, x_begin, x_end, base, dx, dy, rs, mipped, fogged);                                   \
+    }
+SHADED_SPAN_VARIANT(shaded_span_flat, 0, 0)
+SHADED_SPAN_VARIANT(shaded_span_mipped, 1, 0)
+SHADED_SPAN_VARIANT(shaded_span_flat_fogged, 0, 1)
+SHADED_SPAN_VARIANT(shaded_span_mipped_fogged, 1, 1)
+#undef SHADED_SPAN_VARIANT
 
-static void shaded_span_mipped(r3_context *ctx, int y, int x_begin, int x_end, const float *base, const float *dx,
-                               const float *dy, const raster_state *rs)
-{
-    shaded_span(ctx, y, x_begin, x_end, base, dx, dy, rs, 1);
-}
+typedef void (*span_function)(r3_context *, int, int, int, const float *, const float *, const float *,
+                              const raster_state *);
 
 static void raster_triangle(r3_context *ctx, const screen_vertex *v0, const screen_vertex *v1, const screen_vertex *v2,
                             const raster_state *rs, int stencil_delta)
@@ -631,6 +696,8 @@ static void raster_triangle(r3_context *ctx, const screen_vertex *v0, const scre
     if (y_begin >= y_end) return;
 
     const int mipped = rs->texture_levels > 0 || rs->normal_levels > 0;
+    const span_function span = mipped ? (rs->fogged ? shaded_span_mipped_fogged : shaded_span_mipped)
+                                      : (rs->fogged ? shaded_span_flat_fogged : shaded_span_flat);
     float long_slope = (bottom->x - top->x) / (bottom->y - top->y);
     float upper_slope = mid->y > top->y ? (mid->x - top->x) / (mid->y - top->y) : 0.0f;
     float lower_slope = bottom->y > mid->y ? (bottom->x - mid->x) / (bottom->y - mid->y) : 0.0f;
@@ -645,8 +712,7 @@ static void raster_triangle(r3_context *ctx, const screen_vertex *v0, const scre
         int x_end = clamp_int((int)ceilf(right - 0.5f), 0, ctx->width);
         if (x_begin >= x_end) continue;
         if (rs->stencil_mode) stencil_span(ctx, y, x_begin, x_end, base, dx, dy, stencil_delta);
-        else if (mipped) shaded_span_mipped(ctx, y, x_begin, x_end, base, dx, dy, rs);
-        else shaded_span_flat(ctx, y, x_begin, x_end, base, dx, dy, rs);
+        else span(ctx, y, x_begin, x_end, base, dx, dy, rs);
     }
 }
 
@@ -762,12 +828,13 @@ void r3_draw_mesh(r3_context *ctx, const r3_mesh *mesh, const r3_mat4 *model)
         mesh->lightmap ? mesh->lightmap : &black_texture,
         normal_map ? ATTR_COUNT : ATTR_BASIC_COUNT, 0,
         mesh->blend, mesh->alpha_cut, 256 - unit_256(mesh->transparency),
-        normal_map, 0, 0, { { 0 } }, { 0 } /* mip levels: below */
+        normal_map, 0, 0, { { 0 } }, { 0 }, 0, 0, 0.0f, 0.0f /* mip levels and fog: below */
     };
     if (mesh->blend != R3_BLEND_OPAQUE) {
         if (rs.opacity == 0) return;
         ctx->blend_phase++;
     }
+    fog_setup(ctx, mesh->blend, &rs.fogged, &rs.fog_target, &rs.fog_scale, &rs.fog_offset);
     rs.texture_levels = usable_levels(rs.texture->width_bits, rs.texture->height_bits, rs.texture->mip_levels);
     if (rs.texture_levels) mip_table(rs.texture_mips, rs.texture->width_bits, rs.texture->height_bits, rs.texture_levels);
     if (normal_map) {
@@ -853,7 +920,8 @@ void r3_draw_shadow_volume(r3_context *ctx, const r3_mesh *mesh, const r3_mat4 *
         to_clip(ctx, add(world, scale(away, extrusion)), &scratch[i * 2 + 1]);
     }
 
-    raster_state rs = { &white_texture, &black_texture, 1, 1, R3_BLEND_OPAQUE, 0, 256, NULL, 0, 0, { { 0 } }, { 0 } };
+    raster_state rs = { &white_texture, &black_texture, 1, 1, R3_BLEND_OPAQUE, 0, 256, NULL, 0, 0, { { 0 } }, { 0 },
+                        0, 0, 0.0f, 0.0f };
     for (int t = 0; t < mesh->triangle_count; t++) {
         if (!triangle_faces_light(mesh, t, local_light, is_point)) continue;
         const uint16_t *idx = &mesh->indices[t * 3];
@@ -887,6 +955,10 @@ void r3_draw_sprites(r3_context *ctx, const r3_sprite *sprites, int count, const
 {
     const r3_texture *t = texture ? texture : &white_texture;
     const int levels = usable_levels(t->width_bits, t->height_bits, t->mip_levels);
+    int fogged = 0;
+    uint32_t fog_target = 0;
+    float fog_scale = 0.0f, fog_offset = 0.0f;
+    fog_setup(ctx, blend, &fogged, &fog_target, &fog_scale, &fog_offset);
     uint32_t offsets[R3_MAX_MIP_LEVELS + 1];
     level_offsets(offsets, t->width_bits, t->height_bits, levels);
     for (int s = 0; s < count; s++) {
@@ -931,6 +1003,7 @@ void r3_draw_sprites(r3_context *ctx, const r3_sprite *sprites, int count, const
         int32_t u_step = (int32_t)(texels_x * FIXED_ONE);
         int32_t u_start = (int32_t)(((float)x_begin + 0.5f - left) * texels_x * FIXED_ONE);
         int tint_r = unit_256(sprite->r), tint_g = unit_256(sprite->g), tint_b = unit_256(sprite->b);
+        const int fog = fogged ? (int)(fog_amount(w, fog_scale, fog_offset) >> 16) : 0; /* the same all over */
         int opacity = unit_256(sprite->a);
 
         for (int y = y_begin; y < y_end; y++) {
@@ -950,6 +1023,7 @@ void r3_draw_sprites(r3_context *ctx, const r3_sprite *sprites, int count, const
                 uint16_t tinted = (uint16_t)(((((texel >> 11) * tint_r) >> 8) << 11) |
                                              (((((texel >> 5) & 63) * tint_g) >> 8) << 5) |
                                              (((texel & 31) * tint_b) >> 8));
+                if (fog) tinted = fog_pixel(tinted, fog, fog_target, dither_row[(x + (int)phase) & 3]);
                 if (blend == R3_BLEND_OPAQUE) {
                     *depth = z;
                     *color = tinted;

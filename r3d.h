@@ -110,6 +110,9 @@ typedef struct {
     int light_count;
     int shadow_brightness;
     uint32_t blend_phase; /* advances with every translucent draw, so stacked layers round differently */
+    /* distance fog, set by r3_set_fog; off while fog_end <= fog_start (as r3_init leaves it) */
+    uint16_t fog_color;
+    float fog_start, fog_end;
 } r3_context;
 
 r3_vec3 r3_vec3_make(float x, float y, float z);
@@ -131,6 +134,13 @@ void r3_init(r3_context *ctx, int width, int height, uint16_t *color, uint16_t *
              r3_clip_vertex *scratch, int scratch_capacity);
 void r3_set_camera(r3_context *ctx, const r3_mat4 *view, float vertical_fov_radians, float near_plane);
 void r3_clear(r3_context *ctx, uint16_t clear_color);
+/*
+ * Distance fog: from start to end (depth along the view direction, in world units) every mesh and sprite drawn
+ * afterwards fades into color, linearly, per pixel; beyond end it is all fog. Opaque and ALPHA surfaces fade to
+ * the colour, ADD ones fade out (they would otherwise add the fog colour on top). Clear with the same colour so
+ * the background matches. end <= start turns it off. Shadows from r3_apply_shadows darken fogged pixels too.
+ */
+void r3_set_fog(r3_context *ctx, uint16_t color, float start, float end);
 
 void r3_mesh_build_adjacency(r3_mesh *mesh, int32_t *adjacency);
 /* Per-vertex tangents for normal mapping, 4 floats per vertex, from the positions, normals and texture

@@ -17,6 +17,7 @@ browser, on a handheld, a microcontroller with an FPU or a homebrew console ([do
 
 - Perspective-correct textured triangles, a 16-bit depth buffer, near and frustum clipping
 - Mipmaps, chosen per span, also for normal maps and sprites; alpha-cut textures keep their coverage
+- Distance fog per pixel, for meshes and sprites in every blend mode
 - Per-vertex lighting: ambient plus up to 8 directional or point lights, and lightmaps on top
 - Normal maps that ride on the vertex lighting: plain Lambert per pixel for one light, for two multiplies and an add
 - Stencil shadow volumes
@@ -59,7 +60,7 @@ target_link_libraries(my_game PRIVATE r3d::model)   # renderer, UI, particles an
 | `r3d_model.h`, `r3d_model.c`, `r3d_obj.c`, `r3d_map.c`, `r3d_iqm.c` | Loaders and skinning (`r3d_model_internal.h` is private to them) |
 | `demo.c` | A benchmark: a lightmapped floor, two cubes and their shadows; prints ms per frame |
 | `examples/showcase.c` | The scene in the pictures |
-| `tests/` | Five test programs, run by `ctest`; `tests/assets` holds the exporter files they check against |
+| `tests/` | Six test programs, run by `ctest`; `tests/assets` holds the exporter files they check against |
 
 ## Drawing
 
@@ -130,6 +131,26 @@ Textures without levels draw exactly as before, at the same speed. With levels, 
 percent on small textures that fit in the cache anyway (64 x 64 on a desktop CPU), and the frame time stops
 growing with the texture size: on the benchmark floor at 320 x 240 a 1024 x 1024 texture draws in 0.90 ms with
 mipmaps and 0.94 ms without. On CPUs with small caches (handhelds, microcontrollers) the break-even comes sooner.
+
+## Fog
+
+```c
+uint16_t haze = r3_rgb565(150, 160, 180);
+r3_set_fog(&ctx, haze, 3.0f, 30.0f);   /* starts 3 units in front of the camera, all fog from 30 on */
+r3_clear(&ctx, haze);                  /* the background is the fog too */
+```
+
+![A checkered floor fading into a grey-blue haze towards the horizon](docs/images/fog.png)
+
+*Rendered by [tests/test_fog.c](tests/test_fog.c) at 160 x 120, shown at 2x.*
+
+Between the two distances (depth along the view direction) every mesh and sprite fades linearly into the fog
+colour, worked out per pixel: exactly at the ends of each 16-pixel span and in a straight line between them, like
+the texture coordinates. Opaque and translucent surfaces fade to the colour; additive ones (fire, sparks, glows)
+fade out instead, so they do not light the fog up. The blend runs in 32 steps on all three channels at once, and
+the ordered dither of the blending rounds the steps so they show no bands. The UI and `r3_fill_rect` are not
+fogged. `end <= start` turns fog off, as `r3_init` leaves it; then meshes draw as before, at the same speed. On
+the benchmark scene with fog over most of the floor a frame takes about 17 percent longer.
 
 ## Normal maps
 
@@ -254,9 +275,9 @@ big-endian CPUs and on those that fault on unaligned access.
 
 ## Tests
 
-`ctest` runs five programs: the loaders against real exporter files plus fuzzing, blending and particles,
-normal mapping against plain Lambert, mipmap building and which level each surface reads, and every UI widget
-by mouse and by keys. Their expected values are worked
+`ctest` runs six programs: the loaders against real exporter files plus fuzzing, blending and particles,
+normal mapping against plain Lambert, mipmap building and which level each surface reads, fog in every blend mode
+and across a slanted wall, and every UI widget by mouse and by keys. Their expected values are worked
 out by hand, not recorded from the renderer, and each test was checked by breaking the code it guards. To check
 the IQM conventions against the IQM project's own sample, download `mrfixit.iqm` from the
 [IQM repository](https://github.com/lsalzman/iqm/tree/master/demo) and configure with

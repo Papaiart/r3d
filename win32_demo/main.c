@@ -8,6 +8,7 @@
  *   - fire, sparks and smoke particles (additive and alpha-blended sprites)
  *   - alpha-cut grate and alpha-blended glass
  *   - mipmaps on every texture, normal map and the particles, so distant surfaces do not shimmer
+ *   - distance fog, per pixel, that the fire and sparks fade out of instead of lighting it up
  *   - up to 8 dynamic lights: the fire, an orbiting blue lamp, a moonlight and your own lantern
  *   - the immediate-mode UI with mouse and keyboard
  *   - the internal resolution can be switched live from 320x180 up to 1920x1080
@@ -15,7 +16,7 @@
  * The RGB565 colour buffer goes to the window as it is: GDI takes 565 directly with BI_BITFIELDS.
  *
  * Controls: F1 panel on/off, right mouse + WASD/QE to fly (Shift = faster), 1-6 resolution, N normal maps,
- * M mipmaps, H shadows, P particles, L lantern, T camera tour, F12 screenshot, Esc quit.
+ * M mipmaps, F fog, H shadows, P particles, L lantern, T camera tour, F12 screenshot, Esc quit.
  */
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
@@ -338,9 +339,9 @@ static const int resolutions[][2] = { { 320, 180 }, { 480, 270 }, { 640, 360 }, 
 
 static struct {
     int resolution;
-    int show_panel, tour, normal_maps, shadows, particles, translucency, animate, lantern, moonlight, mipmaps;
-    float ambient, shadow_darkness, fov_degrees, time_scale;
-} settings = { 2, 1, 1, 1, 1, 1, 1, 1, 0, 1, 1, 0.13f, 0.5f, 65.0f, 1.0f };
+    int show_panel, tour, normal_maps, shadows, particles, translucency, animate, lantern, moonlight, mipmaps, fog;
+    float ambient, shadow_darkness, fov_degrees, time_scale, fog_distance;
+} settings = { 2, 1, 1, 1, 1, 1, 1, 1, 0, 1, 1, 1, 0.13f, 0.5f, 65.0f, 1.0f, 26.0f };
 
 static struct { r3_vec3 eye; float yaw, pitch; } camera;
 
@@ -467,7 +468,11 @@ static void render_scene(float t)
     }
     ctx.shadow_brightness = (int)(256.0f * (1.0f - settings.shadow_darkness));
 
-    r3_clear(&ctx, r3_rgb565(10, 12, 20));
+    /* fog: a night haze from a quarter of the fog distance on; the sky behind is the same colour */
+    const uint16_t haze = r3_rgb565(26, 30, 44);
+    if (settings.fog) r3_set_fog(&ctx, haze, settings.fog_distance * 0.25f, settings.fog_distance);
+    else r3_set_fog(&ctx, 0, 0.0f, 0.0f);
+    r3_clear(&ctx, settings.fog ? haze : r3_rgb565(10, 12, 20));
 
     /* 1. everything opaque */
     r3_mat4 identity = r3_mat4_identity();
@@ -620,6 +625,7 @@ static LRESULT CALLBACK window_proc(HWND hwnd, UINT message, WPARAM wp, LPARAM l
         case VK_F12: screenshot_requested = 1; break;
         case 'N': settings.normal_maps = !settings.normal_maps; break;
         case 'M': settings.mipmaps = !settings.mipmaps; break;
+        case 'F': settings.fog = !settings.fog; break;
         case 'H': settings.shadows = !settings.shadows; break;
         case 'P': settings.particles = !settings.particles; break;
         case 'L': settings.lantern = !settings.lantern; break;
@@ -717,6 +723,7 @@ static void draw_ui(double frame_ms, double render_ms, double fps)
         if (r3_ui_button(&ui, "Resolution -")) pending_resolution = settings.resolution - 1;
         r3_ui_checkbox(&ui, "Normal maps", &settings.normal_maps);
         r3_ui_checkbox(&ui, "Mipmaps", &settings.mipmaps);
+        r3_ui_checkbox(&ui, "Fog", &settings.fog);
         r3_ui_checkbox(&ui, "Stencil shadows", &settings.shadows);
         r3_ui_checkbox(&ui, "Particles", &settings.particles);
         r3_ui_checkbox(&ui, "Glass (alpha)", &settings.translucency);
@@ -731,13 +738,14 @@ static void draw_ui(double frame_ms, double render_ms, double fps)
         r3_ui_slider(&ui, "Shadows", &settings.shadow_darkness, 0.0f, 1.0f);
         r3_ui_slider(&ui, "FOV", &settings.fov_degrees, 40.0f, 110.0f);
         r3_ui_slider(&ui, "Time", &settings.time_scale, 0.0f, 2.0f);
+        r3_ui_slider(&ui, "Fog", &settings.fog_distance, 8.0f, 60.0f);
         if (r3_ui_button(&ui, "Screenshot")) screenshot_requested = 1;
         if (r3_ui_button(&ui, "Quit")) running = 0;
         r3_ui_panel_end(&ui);
     } else {
         r3_ui_text(&ui, 6 * s, 6 * s, gold, "R3D  %dx%d  %.0f fps  %.2f ms", width, height, fps, render_ms);
     }
-    const char *help = "F1 panel  RMB+WASD/QE fly  1-6 resolution  N/M/H/P/L/T toggles  Esc quit";
+    const char *help = "F1 panel  RMB+WASD/QE fly  1-6 resolution  N/M/F/H/P/L/T toggles  Esc quit";
     if (r3_ui_text_width(&ui, help) + 12 * s <= width) r3_ui_text(&ui, 6 * s, height - line - 4 * s, dim, "%s", help);
     (void)frame_ms;
     r3_ui_end(&ui);

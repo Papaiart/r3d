@@ -13,6 +13,8 @@ What it shows:
 - an alpha-cut grate and alpha-blended glass
 - mipmaps on every texture, normal map and the particles, so distant walls and floors do not shimmer; the grate
   keeps its bars in the distance (its levels are built for its alpha cut)
+- distance fog: a night haze the far walls fade into, while the fire and sparks fade out of it instead of
+  lighting it up; its distance is on a slider
 - dynamic lights: the fire, an orbiting blue lamp, moonlight and a lantern that follows the camera
 - the immediate-mode UI, usable with the mouse or the keyboard
 - the internal resolution, switchable while the demo runs, from 320x180 up to 1920x1080
@@ -40,7 +42,7 @@ can also live anywhere else.
 | Right mouse + move | Look around (stops the camera tour) |
 | W A S D, Q E, wheel | Fly (hold Shift to go faster) |
 | 1 to 6 | Resolution: 320x180, 480x270, 640x360, 960x540, 1280x720, 1920x1080 |
-| N / M / H / P / L / T | Normal maps / mipmaps / shadows / particles / lantern / camera tour |
+| N / M / F / H / P / L / T | Normal maps / mipmaps / fog / shadows / particles / lantern / camera tour |
 | Arrow keys, Enter | Move between and change the UI widgets |
 | F12 | Save a BMP screenshot next to the exe |
 | Esc | Quit |
