@@ -363,12 +363,19 @@ static int clip_polygon(const r3_context *ctx, const r3_clip_vertex *in, int cou
     return out_count;
 }
 
-static void project(const r3_context *ctx, const r3_clip_vertex *c, screen_vertex *s, int attribute_count)
+/* Projection in two steps: the position, which is all back-face culling needs, then the other attributes for the
+   triangles that are drawn. */
+static void project_position(const r3_context *ctx, const r3_clip_vertex *c, screen_vertex *s)
 {
     float inv_w = 1.0f / c->w;
     s->x = ctx->half_width + c->x * inv_w * ctx->half_width;
     s->y = ctx->half_height - c->y * inv_w * ctx->half_height;
     s->attr[ATTR_INV_W] = inv_w;
+}
+
+static void project_attributes(const r3_clip_vertex *c, screen_vertex *s, int attribute_count)
+{
+    float inv_w = s->attr[ATTR_INV_W];
     if (attribute_count == 1) return;
     s->attr[ATTR_U] = c->u * inv_w;
     s->attr[ATTR_V] = c->v * inv_w;
@@ -386,6 +393,14 @@ static void project(const r3_context *ctx, const r3_clip_vertex *c, screen_verte
 }
 
 static int clamp_int(int value, int low, int high) { return value < low ? low : value > high ? high : value; }
+
+/* (int)ceilf(f) without the library call: truncate, then step up if that went down. Out of range it gives what the
+   conversion gives (the callers clamp). */
+static int ceil_int(float f)
+{
+    int i = (int)f;
+    return i + ((float)i < f);
+}
 
 static uint32_t depth_at(const r3_context *ctx, const float *base, const float *dx, const float *dy, float px, float py)
 {
@@ -414,11 +429,12 @@ static void stencil_span(r3_context *ctx, int y, int x_begin, int x_end,
 #define R3_FORCE_INLINE static inline
 #endif
 
-/* Compiled four times, with mipped and fogged constants: choosing a level per span makes the texture pointer and
-   masks change inside the span loop, and fog adds a step to every pixel; draws without them should not pay. */
+/* Compiled eight times, with mipped, fogged and lightmapped constants: choosing a level per span makes the texture
+   pointer and masks change inside the span loop, fog adds a step to every pixel, and a lightmap a lookup; draws
+   without them should not pay. Without a lightmap (the black 1 x 1 default) the lookup would add 0. */
 R3_FORCE_INLINE void shaded_span(r3_context *ctx, int y, int x_begin, int x_end, const float *base,
                                  const float *dx, const float *dy, const raster_state *rs, const int mipped,
-                                 const int fogged)
+                                 const int fogged, const int lightmapped)
 {
     float px = x_begin + 0.5f, py = y + 0.5f;
     float inv_w = base[ATTR_INV_W] + dx[ATTR_INV_W] * px + dy[ATTR_INV_W] * py;
@@ -454,6 +470,7 @@ R3_FORCE_INLINE void shaded_span(r3_context *ctx, int y, int x_begin, int x_end,
     const int alpha_cut = rs->alpha_cut, opacity = rs->opacity;
     const r3_normal_map *normal_map = rs->normal_map;
     const int plain = blend == R3_BLEND_OPAQUE && (alpha_cut == 0 || !alpha) && !normal_map;
+    const int bumped = blend == R3_BLEND_OPAQUE && (alpha_cut == 0 || !alpha) && normal_map; /* opaque, no cut */
 
     /* normal map: sampled with the texture's coordinates, rescaled to its own size */
     const int8_t *normals = NULL;
@@ -556,29 +573,42 @@ R3_FORCE_INLINE void shaded_span(r3_context *ctx, int y, int x_begin, int x_end,
         inv_w += dx[ATTR_INV_W] * n;
         u_over_w += dx[ATTR_U] * n;
         v_over_w += dx[ATTR_V] * n;
-        lu_over_w += dx[ATTR_LIGHTMAP_U] * n;
-        lv_over_w += dx[ATTR_LIGHTMAP_V] * n;
+        if (lightmapped) {
+            lu_over_w += dx[ATTR_LIGHTMAP_U] * n;
+            lv_over_w += dx[ATTR_LIGHTMAP_V] * n;
+        }
         w = 1.0f / (inv_w > 1e-6f ? inv_w : 1e-6f);
         int32_t u_next = (int32_t)(u_over_w * w * u_scale), v_next = (int32_t)(v_over_w * w * v_scale);
-        int32_t lu_next = (int32_t)(lu_over_w * w * FIXED_ONE), lv_next = (int32_t)(lv_over_w * w * FIXED_ONE);
-        int32_t u_step, v_step, lu_step, lv_step;
-        if (n == R3_SPAN_LENGTH) {
-            u_step = (u_next - u) / R3_SPAN_LENGTH; v_step = (v_next - v) / R3_SPAN_LENGTH;
-            lu_step = (lu_next - lu) / R3_SPAN_LENGTH; lv_step = (lv_next - lv) / R3_SPAN_LENGTH;
-        } else {
-            u_step = (u_next - u) / n; v_step = (v_next - v) / n;
-            lu_step = (lu_next - lu) / n; lv_step = (lv_next - lv) / n;
+        int32_t lu_next = 0, lv_next = 0, fog_next = 0;
+        if (lightmapped) {
+            lu_next = (int32_t)(lu_over_w * w * FIXED_ONE);
+            lv_next = (int32_t)(lv_over_w * w * FIXED_ONE);
         }
-        int32_t fog_next = 0;
-        if (fogged) {
-            fog_next = fog_amount(w, rs->fog_scale, rs->fog_offset);
-            fog_step = (fog_next - fog) / n;
+        if (fogged) fog_next = fog_amount(w, rs->fog_scale, rs->fog_offset);
+        int32_t u_step = 0, v_step = 0, lu_step = 0, lv_step = 0;
+        /* A span cut short by the triangle's edge divides by n; with n a constant in each case the compiler
+           divides by multiplying, which gives the same quotients without the slow division. */
+#define SPAN_STEPS(k)                                                                                                \
+    do {                                                                                                             \
+        u_step = (u_next - u) / (k); v_step = (v_next - v) / (k);                                                    \
+        if (lightmapped) { lu_step = (lu_next - lu) / (k); lv_step = (lv_next - lv) / (k); }                         \
+        if (fogged) fog_step = (fog_next - fog) / (k);                                                               \
+    } while (0)
+        if (n == R3_SPAN_LENGTH) SPAN_STEPS(R3_SPAN_LENGTH);
+        else switch (n) {
+            case 1: SPAN_STEPS(1); break;   case 2: SPAN_STEPS(2); break;   case 3: SPAN_STEPS(3); break;
+            case 4: SPAN_STEPS(4); break;   case 5: SPAN_STEPS(5); break;   case 6: SPAN_STEPS(6); break;
+            case 7: SPAN_STEPS(7); break;   case 8: SPAN_STEPS(8); break;   case 9: SPAN_STEPS(9); break;
+            case 10: SPAN_STEPS(10); break; case 11: SPAN_STEPS(11); break; case 12: SPAN_STEPS(12); break;
+            case 13: SPAN_STEPS(13); break; case 14: SPAN_STEPS(14); break; case 15: SPAN_STEPS(15); break;
+            default: SPAN_STEPS(n); break;
         }
+#undef SPAN_STEPS
 #define TEXEL_INDEX ((((uint32_t)v >> 16) & texture_v_mask) << texture_width_bits | (((uint32_t)u >> 16) & texture_u_mask))
 #define LIT(texel, extra_r, extra_g, extra_b)                                                                         \
     do {                                                                                                             \
-        uint16_t lumel = lumels[((((uint32_t)lv >> 16) & lightmap_v_mask) << lightmap_width_bits) |                  \
-                                (((uint32_t)lu >> 16) & lightmap_u_mask)];                                           \
+        uint16_t lumel = lightmapped ? lumels[((((uint32_t)lv >> 16) & lightmap_v_mask) << lightmap_width_bits) |    \
+                                              (((uint32_t)lu >> 16) & lightmap_u_mask)] : 0;                         \
         int light_r = ((lumel >> 8) & 0xF8) + (r >> 16) + (extra_r);                                                 \
         int light_g = ((lumel >> 3) & 0xFC) + (g >> 16) + (extra_g);                                                 \
         int light_b = ((lumel << 3) & 0xF8) + (b >> 16) + (extra_b);                                                 \
@@ -600,8 +630,34 @@ R3_FORCE_INLINE void shaded_span(r3_context *ctx, int y, int x_begin, int x_end,
                         lit = fog_pixel(lit, fog >> 16, fog_target, dither_row[(dither_x + (int)(color - span_start)) & 3]);
                     *color = lit;
                 }
-                u += u_step; v += v_step; lu += lu_step; lv += lv_step;
+                u += u_step; v += v_step;
+                if (lightmapped) { lu += lu_step; lv += lv_step; }
                 r += r_step; g += g_step; b += b_step;
+                if (fogged) fog += fog_step;
+                depth_value += (uint32_t)depth_step;
+                color++; depth++;
+            }
+        } else if (bumped) {
+            /* the common normal-mapped wall: as below, without the alpha and blend tests */
+            for (int i = 0; i < n; i++) {
+                uint16_t z = (uint16_t)(depth_value >> DEPTH_SHIFT);
+                if (z > *depth) {
+                    *depth = z;
+                    uint16_t texel = texels[TEXEL_INDEX], lit;
+                    const int8_t *texel_normal = normals + 3 * ((((uint32_t)v >> normal_v_shift) & normal_v_mask) << normal_width_bits |
+                                                     (((uint32_t)u >> normal_u_shift) & normal_u_mask));
+                    int tilt = ((texel_normal[2] * 256 + texel_normal[0] * (su >> 8) +
+                                 texel_normal[1] * (sv >> 8)) * 516 + 32768) >> 16;
+                    tilt = clamp_int(tilt, 0, 1024);
+                    LIT(texel, ((dr >> 16) * tilt) >> 8, ((dg >> 16) * tilt) >> 8, ((db >> 16) * tilt) >> 8);
+                    if (fogged)
+                        lit = fog_pixel(lit, fog >> 16, fog_target, dither_row[(dither_x + (int)(color - span_start)) & 3]);
+                    *color = lit;
+                }
+                u += u_step; v += v_step;
+                if (lightmapped) { lu += lu_step; lv += lv_step; }
+                r += r_step; g += g_step; b += b_step;
+                dr += dr_step; dg += dg_step; db += db_step; su += su_step; sv += sv_step;
                 if (fogged) fog += fog_step;
                 depth_value += (uint32_t)depth_step;
                 color++; depth++;
@@ -640,7 +696,8 @@ R3_FORCE_INLINE void shaded_span(r3_context *ctx, int y, int x_begin, int x_end,
                         }
                     }
                 }
-                u += u_step; v += v_step; lu += lu_step; lv += lv_step;
+                u += u_step; v += v_step;
+                if (lightmapped) { lu += lu_step; lv += lv_step; }
                 r += r_step; g += g_step; b += b_step;
                 dr += dr_step; dg += dg_step; db += db_step; su += su_step; sv += sv_step;
                 if (fogged) fog += fog_step;
@@ -656,20 +713,27 @@ R3_FORCE_INLINE void shaded_span(r3_context *ctx, int y, int x_begin, int x_end,
     }
 }
 
-#define SHADED_SPAN_VARIANT(name, mipped, fogged)                                                                  \
+#define SHADED_SPAN_VARIANT(name, mipped, fogged, lightmapped)                                                     \
     static void name(r3_context *ctx, int y, int x_begin, int x_end, const float *base, const float *dx,          \
                      const float *dy, const raster_state *rs)                                                    \
     {                                                                                                            \
-        shaded_span(ctx, y, x_begin, x_end, base, dx, dy, rs, mipped, fogged);                                   \
+        shaded_span(ctx, y, x_begin, x_end, base, dx, dy, rs, mipped, fogged, lightmapped);                      \
     }
-SHADED_SPAN_VARIANT(shaded_span_flat, 0, 0)
-SHADED_SPAN_VARIANT(shaded_span_mipped, 1, 0)
-SHADED_SPAN_VARIANT(shaded_span_flat_fogged, 0, 1)
-SHADED_SPAN_VARIANT(shaded_span_mipped_fogged, 1, 1)
+SHADED_SPAN_VARIANT(span_000, 0, 0, 0)
+SHADED_SPAN_VARIANT(span_001, 0, 0, 1)
+SHADED_SPAN_VARIANT(span_010, 0, 1, 0)
+SHADED_SPAN_VARIANT(span_011, 0, 1, 1)
+SHADED_SPAN_VARIANT(span_100, 1, 0, 0)
+SHADED_SPAN_VARIANT(span_101, 1, 0, 1)
+SHADED_SPAN_VARIANT(span_110, 1, 1, 0)
+SHADED_SPAN_VARIANT(span_111, 1, 1, 1)
 #undef SHADED_SPAN_VARIANT
 
 typedef void (*span_function)(r3_context *, int, int, int, const float *, const float *, const float *,
                               const raster_state *);
+/* indexed by mipped * 4 + fogged * 2 + lightmapped */
+static const span_function span_variants[8] = { span_000, span_001, span_010, span_011,
+                                                span_100, span_101, span_110, span_111 };
 
 static void raster_triangle(r3_context *ctx, const screen_vertex *v0, const screen_vertex *v1, const screen_vertex *v2,
                             const raster_state *rs, int stencil_delta)
@@ -691,13 +755,12 @@ static void raster_triangle(r3_context *ctx, const screen_vertex *v0, const scre
     if (bottom->y < top->y) { swap = top; top = bottom; bottom = swap; }
     if (bottom->y < mid->y) { swap = mid; mid = bottom; bottom = swap; }
 
-    int y_begin = clamp_int((int)ceilf(top->y - 0.5f), 0, ctx->height);
-    int y_end = clamp_int((int)ceilf(bottom->y - 0.5f), 0, ctx->height);
+    int y_begin = clamp_int(ceil_int(top->y - 0.5f), 0, ctx->height);
+    int y_end = clamp_int(ceil_int(bottom->y - 0.5f), 0, ctx->height);
     if (y_begin >= y_end) return;
 
     const int mipped = rs->texture_levels > 0 || rs->normal_levels > 0;
-    const span_function span = mipped ? (rs->fogged ? shaded_span_mipped_fogged : shaded_span_mipped)
-                                      : (rs->fogged ? shaded_span_flat_fogged : shaded_span_flat);
+    const span_function span = span_variants[mipped * 4 + (rs->fogged != 0) * 2 + (rs->lightmap != &black_texture)];
     float long_slope = (bottom->x - top->x) / (bottom->y - top->y);
     float upper_slope = mid->y > top->y ? (mid->x - top->x) / (mid->y - top->y) : 0.0f;
     float lower_slope = bottom->y > mid->y ? (bottom->x - mid->x) / (bottom->y - mid->y) : 0.0f;
@@ -708,8 +771,8 @@ static void raster_triangle(r3_context *ctx, const screen_vertex *v0, const scre
         float short_x = yc < mid->y ? top->x + upper_slope * (yc - top->y) : mid->x + lower_slope * (yc - mid->y);
         float left = long_x < short_x ? long_x : short_x;
         float right = long_x < short_x ? short_x : long_x;
-        int x_begin = clamp_int((int)ceilf(left - 0.5f), 0, ctx->width);
-        int x_end = clamp_int((int)ceilf(right - 0.5f), 0, ctx->width);
+        int x_begin = clamp_int(ceil_int(left - 0.5f), 0, ctx->width);
+        int x_end = clamp_int(ceil_int(right - 0.5f), 0, ctx->width);
         if (x_begin >= x_end) continue;
         if (rs->stencil_mode) stencil_span(ctx, y, x_begin, x_end, base, dx, dy, stencil_delta);
         else span(ctx, y, x_begin, x_end, base, dx, dy, rs);
@@ -720,22 +783,26 @@ static void draw_triangle(r3_context *ctx, const r3_clip_vertex *a, const r3_cli
                           const raster_state *rs)
 {
     if (a->outcode & b->outcode & c->outcode) return;
-    r3_clip_vertex buffers[2][MAX_POLYGON_VERTICES];
-    r3_clip_vertex *polygon = buffers[0];
-    polygon[0] = *a; polygon[1] = *b; polygon[2] = *c;
+    const r3_clip_vertex *corners[MAX_POLYGON_VERTICES] = { a, b, c };
     int count = 3;
     uint8_t crossed = a->outcode | b->outcode | c->outcode;
-    for (int plane = 0; plane < PLANE_COUNT && count >= 3; plane++) {
-        if (!(crossed & (1 << plane))) continue;
-        r3_clip_vertex *target = polygon == buffers[0] ? buffers[1] : buffers[0];
-        count = clip_polygon(ctx, polygon, count, target, plane);
-        polygon = target;
+    r3_clip_vertex buffers[2][MAX_POLYGON_VERTICES];
+    if (crossed) { /* most triangles are inside the view and need no copies */
+        r3_clip_vertex *polygon = buffers[0];
+        polygon[0] = *a; polygon[1] = *b; polygon[2] = *c;
+        for (int plane = 0; plane < PLANE_COUNT && count >= 3; plane++) {
+            if (!(crossed & (1 << plane))) continue;
+            r3_clip_vertex *target = polygon == buffers[0] ? buffers[1] : buffers[0];
+            count = clip_polygon(ctx, polygon, count, target, plane);
+            polygon = target;
+        }
+        if (count < 3) return;
+        for (int i = 0; i < count; i++) corners[i] = &polygon[i];
     }
-    if (count < 3) return;
 
     screen_vertex screen[MAX_POLYGON_VERTICES];
     float area = 0.0f;
-    for (int i = 0; i < count; i++) project(ctx, &polygon[i], &screen[i], rs->attribute_count);
+    for (int i = 0; i < count; i++) project_position(ctx, corners[i], &screen[i]);
     for (int i = 0; i < count; i++) {
         int j = (i + 1) % count;
         area += screen[i].x * screen[j].y - screen[j].x * screen[i].y;
@@ -748,6 +815,7 @@ static void draw_triangle(r3_context *ctx, const r3_clip_vertex *a, const r3_cli
     } else if (area >= 0.0f) {
         return;
     }
+    for (int i = 0; i < count; i++) project_attributes(corners[i], &screen[i], rs->attribute_count);
     for (int i = 1; i + 1 < count; i++) raster_triangle(ctx, &screen[0], &screen[i], &screen[i + 1], rs, stencil_delta);
 }
 
