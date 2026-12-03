@@ -24,6 +24,8 @@ browser, on a handheld, a microcontroller with an FPU or a homebrew console ([do
 - Stencil shadow volumes
 - Alpha cut, translucent and additive blending, with dithered rounding so stacked layers keep their colour in 565
 - Camera-facing sprites and allocation-free particle emitters (fire, smoke, sparks, dust)
+- Lines and wireframes: depth-tested, fogged 3D lines, mesh edges that stay on their own surface even at grazing
+  angles, and 2D lines
 - An immediate-mode UI: panels, buttons, checkboxes, sliders, progress bars and HUD text in a built-in font,
   driven by mouse or by keyboard and gamepad
 - Optional loaders: **Wavefront OBJ + MTL**, **Quake `.map`** (Quake, Quake 2/3, Valve 220) and **IQM** with
@@ -61,7 +63,7 @@ target_link_libraries(my_game PRIVATE r3d::model)   # renderer, UI, particles an
 | `r3d_model.h`, `r3d_model.c`, `r3d_obj.c`, `r3d_map.c`, `r3d_iqm.c` | Loaders and skinning (`r3d_model_internal.h` is private to them) |
 | `demo.c` | A benchmark: a lightmapped floor, two cubes and their shadows; prints ms per frame |
 | `examples/showcase.c` | The scene in the pictures |
-| `tests/` | Seven test programs, run by `ctest`; `tests/assets` holds the exporter files they check against |
+| `tests/` | Eight test programs, run by `ctest`; `tests/assets` holds the exporter files they check against |
 
 ## Drawing
 
@@ -78,8 +80,9 @@ r3_draw_mesh(&ctx, &mesh, &model_matrix);
 /* then copy `color` to the screen */
 ```
 
-A frame is drawn in this order: opaque and alpha-cut meshes, shadow volumes and `r3_apply_shadows`, then
-everything see-through (translucent meshes from far to near, particles), then the UI.
+A frame is drawn in this order: opaque and alpha-cut meshes (and opaque lines), shadow volumes and
+`r3_apply_shadows`, then everything see-through (translucent meshes from far to near, particles, translucent and
+additive lines), then the UI.
 
 ## Transparency
 
@@ -240,6 +243,36 @@ r3_emitter_draw(&ctx, &emitter);   /* ALPHA emitters are sorted far to near here
 
 Particles are unlit: their colour is their tint. The same seed and time steps give the same particles.
 
+## Lines and wireframes
+
+```c
+r3_line_style style = { 0 };                                /* opaque, depth tested, writes depth */
+style.color = r3_rgb565(90, 255, 160);
+r3_draw_mesh(&ctx, &mesh, &model_matrix);
+r3_draw_mesh_wireframe(&ctx, &mesh, &model_matrix, &style); /* its edges on top of it */
+
+r3_vec3 axes[6] = { { 0, 0, 0 }, { 1, 0, 0 }, { 0, 0, 0 }, { 0, 1, 0 }, { 0, 0, 0 }, { 0, 0, 1 } };
+style.always_visible = 1;                                   /* through everything, writes no depth */
+r3_draw_lines(&ctx, axes, 3, &style);                       /* world space, two points per line */
+
+r3_draw_line_2d(&ctx, 10, 10, 200, 40, r3_rgb565(255, 255, 255), 255);   /* pixels, like r3_fill_rect */
+```
+
+Lines are one pixel wide and unlit, fade into the fog like meshes, and take the same blend modes (`blend` and
+`transparency` in `r3_line_style`; ALPHA and ADD lines write no depth). A 3D line covers one pixel per column (per
+row when steeper than 45 degrees) and leaves out the pixel at its far end, so lines that continue one another and
+the edges of a polygon draw each corner once.
+
+A wireframe is drawn over its mesh or on its own. Edges of triangles facing away are left out unless
+`style.back_faces` is set; on their own, without the mesh, nothing hides the far side's edges that do face the
+camera. An edge stays on top of its own surface even at a grazing angle: the fill wrote each pixel's depth at its
+centre, up to half a pixel from the line, so each edge is tested against its triangles' depth at that centre, not
+its own. Other lines win only a near tie (1/128 of the depth): a line drawn onto a surface seen at a grazing angle
+breaks up, so lift it a little or make it `always_visible`. Without adjacency (`r3_mesh_build_adjacency`) an edge
+that two triangles share is drawn twice, which shows on ALPHA and ADD wireframes. `r3_draw_prepared_mesh_wireframe`
+reads the vertices of `r3_prepare_mesh`, for drawing in bands. In the Windows demo (X key) the wireframe over the
+whole level, 11 000 triangles, adds about 1.3 ms to a frame at 320 x 180 on one thread, and 0.6 ms on 16.
+
 ## UI
 
 `r3d_ui.h` is an immediate-mode UI drawn after the 3D scene. Widgets are called every frame and answer at once;
@@ -311,10 +344,10 @@ big-endian CPUs and on those that fault on unaligned access.
 
 ## Tests
 
-`ctest` runs seven programs: the loaders against real exporter files plus fuzzing, blending and particles,
+`ctest` runs eight programs: the loaders against real exporter files plus fuzzing, blending and particles,
 normal mapping against plain Lambert, mipmap building and which level each surface reads, fog in every blend mode
-and across a slanted wall, a full scene drawn in bands against the same scene drawn whole, and every UI widget by
-mouse and by keys. Their expected values are worked
+and across a slanted wall, the pixels of lines and wireframes with their clipping and depth tests, a full scene
+drawn in bands against the same scene drawn whole, and every UI widget by mouse and by keys. Their expected values are worked
 out by hand, not recorded from the renderer, and each test was checked by breaking the code it guards. To check
 the IQM conventions against the IQM project's own sample, download `mrfixit.iqm` from the
 [IQM repository](https://github.com/lsalzman/iqm/tree/master/demo) and configure with

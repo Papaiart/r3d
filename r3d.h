@@ -208,4 +208,35 @@ void r3_fill_rect(r3_context *ctx, int x, int y, int width, int height, uint16_t
 void r3_draw_sprites(r3_context *ctx, const r3_sprite *sprites, int count, const r3_texture *texture, r3_blend blend,
                      uint8_t alpha_cut);
 
+/*
+ * How 3D lines and wireframes are drawn: one pixel wide, in one colour, unlit, fogged like meshes, clipped to the
+ * view. With everything but the colour zero, a line is opaque, hidden behind what was drawn before it, and writes
+ * depth. A line wins a near tie (1/128 of the depth), so lines drawn onto a surface stay visible, except where they
+ * see it at a grazing angle: lift those a little. Wireframe edges stay on their own mesh at any angle.
+ */
+typedef struct {
+    uint16_t color;
+    r3_blend blend;         /* OPAQUE writes depth; ALPHA and ADD do not: draw them after the opaque scene */
+    uint8_t transparency;   /* ALPHA and ADD: 0 = solid, 255 = invisible */
+    uint8_t always_visible; /* 1: no depth test and no depth write: gizmos, selection outlines, a cursor */
+    uint8_t back_faces;     /* wireframes: also the edges of triangles that face away from the camera */
+} r3_line_style;
+
+/* Lines in world space, two points each: points[0] to points[1], points[2] to points[3], ... The pixel at the end
+   of a line is left out (it belongs to a line that goes on from there), so lines that join draw it once. */
+void r3_draw_lines(r3_context *ctx, const r3_vec3 *points, int line_count, const r3_line_style *style);
+/*
+ * The edges of a mesh's triangles: over the mesh drawn with r3_draw_mesh (they stay on its surface, also at
+ * grazing angles) or on their own. Only triangles facing the camera unless style->back_faces. With adjacency
+ * (r3_mesh_build_adjacency), an edge two triangles share is drawn once, which ALPHA and ADD wireframes need to
+ * look even; without it such edges are drawn twice. Needs scratch for mesh->vertex_count vertices, like
+ * r3_draw_mesh; the prepared variant reads the vertices of r3_prepare_mesh instead, for drawing in bands.
+ */
+void r3_draw_mesh_wireframe(r3_context *ctx, const r3_mesh *mesh, const r3_mat4 *model, const r3_line_style *style);
+void r3_draw_prepared_mesh_wireframe(r3_context *ctx, const r3_mesh *mesh, const r3_clip_vertex *vertices,
+                                     const r3_line_style *style);
+/* 2D: a line in pixels from x0, y0 to x1, y1, both ends included, clipped to the buffer, over whatever is there
+   (no depth), like r3_fill_rect. alpha 255 = solid. */
+void r3_draw_line_2d(r3_context *ctx, int x0, int y0, int x1, int y1, uint16_t color, uint8_t alpha);
+
 #endif

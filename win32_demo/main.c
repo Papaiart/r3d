@@ -346,7 +346,8 @@ static struct {
     int show_panel, tour, normal_maps, shadows, particles, translucency, animate, lantern, moonlight, mipmaps, fog;
     int threads, vsync;
     float ambient, shadow_darkness, fov_degrees, time_scale, fog_distance;
-} settings = { 2, 1, 1, 1, 1, 1, 1, 1, 0, 1, 1, 1, 1, 1, 0.13f, 0.5f, 65.0f, 1.0f, 26.0f };
+    int wireframe;
+} settings = { 2, 1, 1, 1, 1, 1, 1, 1, 0, 1, 1, 1, 1, 1, 0.13f, 0.5f, 65.0f, 1.0f, 26.0f, 0 };
 
 static struct { r3_vec3 eye; float yaw, pitch; } camera;
 
@@ -595,6 +596,27 @@ static void draw_frame(r3_context *c)
         r3_emitter_draw_prepared(c, &smoke);
     }
     for (int i = opaque_count; i < item_count; i++) r3_draw_prepared_mesh(c, &items[i].mesh, items[i].vertices);
+
+    /* 4. wireframe: the edges of every mesh over it, and the point lights as crosses seen through everything */
+    if (settings.wireframe) {
+        r3_line_style edges = { 0 };
+        edges.color = r3_rgb565(90, 255, 160);
+        for (int i = 0; i < item_count; i++) r3_draw_prepared_mesh_wireframe(c, &items[i].mesh, items[i].vertices, &edges);
+        r3_line_style marker = { 0 };
+        marker.color = r3_rgb565(255, 230, 90);
+        marker.always_visible = 1;
+        for (int i = 0; i < c->light_count; i++) {
+            if (c->lights[i].type != R3_LIGHT_POINT) continue;
+            r3_vec3 p = c->lights[i].position, cross[6];
+            for (int axis = 0; axis < 3; axis++) {
+                float d[3] = { 0.0f, 0.0f, 0.0f };
+                d[axis] = 0.25f;
+                cross[axis * 2] = r3_vec3_make(p.x - d[0], p.y - d[1], p.z - d[2]);
+                cross[axis * 2 + 1] = r3_vec3_make(p.x + d[0], p.y + d[1], p.z + d[2]);
+            }
+            r3_draw_lines(c, cross, 3, &marker);
+        }
+    }
 }
 
 /* ------------------------------------------------------------------------------------------------------------ */
@@ -790,6 +812,7 @@ static LRESULT CALLBACK window_proc(HWND hwnd, UINT message, WPARAM wp, LPARAM l
         case 'P': settings.particles = !settings.particles; break;
         case 'L': settings.lantern = !settings.lantern; break;
         case 'T': settings.tour = !settings.tour; break;
+        case 'X': settings.wireframe = !settings.wireframe; break;
         default:
             if (wp >= '1' && wp < '1' + RESOLUTION_COUNT) pending_resolution = (int)(wp - '1');
         }
@@ -889,6 +912,7 @@ static void draw_ui(double frame_ms, double render_ms, double fps)
         r3_ui_checkbox(&ui, "Stencil shadows", &settings.shadows);
         r3_ui_checkbox(&ui, "Particles", &settings.particles);
         r3_ui_checkbox(&ui, "Glass (alpha)", &settings.translucency);
+        r3_ui_checkbox(&ui, "Wireframe", &settings.wireframe);
         r3_ui_panel_end(&ui);
 
         r3_ui_panel_begin(&ui, "Scene", width - margin - panel_width, margin, panel_width, 0);
@@ -907,7 +931,7 @@ static void draw_ui(double frame_ms, double render_ms, double fps)
     } else {
         r3_ui_text(&ui, 6 * s, 6 * s, gold, "R3D  %dx%d  %.0f fps  %.2f ms", width, height, fps, render_ms);
     }
-    const char *help = "F1 panel  RMB+WASD/QE fly  1-6 resolution  N/M/F/J/V/H/P/L/T toggles  Esc quit";
+    const char *help = "F1 panel  RMB+WASD/QE fly  1-6 resolution  N/M/F/J/V/H/P/L/T/X toggles  Esc quit";
     if (r3_ui_text_width(&ui, help) + 12 * s <= width) r3_ui_text(&ui, 6 * s, height - line - 4 * s, dim, "%s", help);
     (void)frame_ms;
     r3_ui_end(&ui);

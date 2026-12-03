@@ -412,6 +412,13 @@ static int ceil_int(float f)
     return i + ((float)i < f);
 }
 
+/* (int)floorf(f), the same way */
+static int floor_int(float f)
+{
+    int i = (int)f;
+    return i - ((float)i > f);
+}
+
 static uint32_t depth_at(const r3_context *ctx, const float *base, const float *dx, const float *dy, float px, float py)
 {
     return (uint32_t)((base[ATTR_INV_W] + dx[ATTR_INV_W] * px + dy[ATTR_INV_W] * py) * ctx->depth_scale);
@@ -1458,5 +1465,303 @@ void r3_fill_rect(r3_context *ctx, int x, int y, int width, int height, uint16_t
         const uint8_t *dither_row = dither[(row + (phase >> 2)) & 3];
         for (int64_t column = x0; column < x1; column++, pixel++)
             *pixel = blend_pixel(color, *pixel, a, R3_BLEND_ALPHA, dither_row[(column + phase) & 3]);
+    }
+}
+
+/* ---- Lines and wireframes ---- */
+
+/* what every pixel of a line draw needs, worked out once per call */
+typedef struct {
+    uint16_t color;
+    r3_blend blend;
+    int opacity; /* 0..256, ALPHA and ADD */
+    int depth_tested;
+    uint32_t phase;
+    int fogged;
+    uint32_t fog_target;
+    float fog_scale, fog_offset;
+} line_state;
+
+/* 0 when the style draws nothing */
+static int line_setup(r3_context *ctx, const r3_line_style *style, line_state *ls)
+{
+    ls->color = style->color;
+    ls->blend = style->blend;
+    ls->opacity = 256 - unit_256(style->transparency);
+    ls->depth_tested = !style->always_visible;
+    if (style->blend != R3_BLEND_OPAQUE) {
+        if (ls->opacity == 0) return 0;
+        ls->phase = ctx->blend_phase++; /* before any band test: every band must count the same draws */
+    } else {
+        ls->phase = ctx->blend_phase;
+    }
+    fog_setup(ctx, style->blend, &ls->fogged, &ls->fog_target, &ls->fog_scale, &ls->fog_offset);
+    return 1;
+}
+
+/* What the depth test of a wireframe edge knows of a triangle the edge belongs to. */
+typedef struct {
+    float plane[3];        /* its inv_w at pixel centre x, y: plane[0] * x + plane[1] * y + plane[2] */
+    float lowest, highest; /* the inv_w it has: its plane far outside it means nothing */
+} edge_face;
+
+/* A line's depth is exact along the line, but the surface under it was filled with its depth at pixel centres,
+   which at a grazing angle are half a pixel and a long way off. A wireframe edge knows the triangles it belongs
+   to (faces), and is tested as close as the nearest of them is at the pixel's centre: what the fill wrote there,
+   if that triangle covers the pixel. Kept within each triangle's own depths, so that a triangle seen edge-on, whose
+   plane changes without bound across the pixel, cannot pull the line through what is in front of it. What is
+   left - rounding, and lines lying on surfaces they know nothing of - slack of 1/128 of the depth takes up: a line
+   wins a near tie, so lines drawn onto a surface stay visible, unless they see it at a grazing angle. */
+static void line_pixel(r3_context *ctx, const line_state *ls, int x, int y, float inv_w, const edge_face *faces,
+                       int face_count)
+{
+    size_t index = (size_t)y * (size_t)ctx->width + (size_t)x;
+    if (ls->depth_tested) {
+        float tested = inv_w, px = (float)x + 0.5f, py = (float)y + 0.5f;
+        for (int i = 0; i < face_count; i++) {
+            const edge_face *f = &faces[i];
+            float there = f->plane[0] * px + f->plane[1] * py + f->plane[2];
+            there = there < f->lowest ? f->lowest : there > f->highest ? f->highest : there; /* NaN stays NaN */
+            if (there > tested) tested = there;
+        }
+        uint32_t z = (uint32_t)(tested * ctx->depth_scale) >> DEPTH_SHIFT;
+        if (z + (z >> 7) + 1 < ctx->depth[index]) return;
+        uint32_t own = (uint32_t)(inv_w * ctx->depth_scale) >> DEPTH_SHIFT;
+        if (ls->blend == R3_BLEND_OPAQUE && own > ctx->depth[index]) ctx->depth[index] = (uint16_t)own;
+    }
+    int threshold = dither[(y + (int)(ls->phase >> 2)) & 3][(x + (int)ls->phase) & 3];
+    uint16_t c = ls->color;
+    if (ls->fogged)
+        c = fog_pixel(c, (int)(fog_amount(1.0f / inv_w, ls->fog_scale, ls->fog_offset) >> 16), ls->fog_target, threshold);
+    uint16_t *pixel = ctx->color + index;
+    *pixel = ls->blend == R3_BLEND_OPAQUE ? c : blend_pixel(c, *pixel, ls->opacity, ls->blend, threshold);
+}
+
+/* A line from a to b between clip positions: clipped to the view, then one pixel per column (per row, for lines
+   steeper than 45 degrees) whose centre the line passes: the pixel the line is in at that centre. A centre exactly
+   at an end counts for a and not for b, so the edges of a closed loop draw each corner once; b to a covers the
+   same pixels but for the ends. Every pixel is worked out on its own, so bands draw what the whole frame does. */
+static void draw_clip_line(r3_context *ctx, const line_state *ls, const r3_clip_vertex *a, const r3_clip_vertex *b,
+                           const edge_face *faces, int face_count)
+{
+    if (a->outcode & b->outcode) return;
+    float t0 = 0.0f, t1 = 1.0f;
+    uint8_t crossed = a->outcode | b->outcode;
+    for (int plane = 0; plane < PLANE_COUNT; plane++) {
+        if (!(crossed & (1 << plane))) continue;
+        float da = plane_distance(a, plane, ctx->near_plane), db = plane_distance(b, plane, ctx->near_plane);
+        float t = da / (da - db);
+        if (da < 0.0f) { if (t > t0) t0 = t; }
+        else if (db < 0.0f) { if (t < t1) t1 = t; }
+    }
+    if (!(t0 < t1)) return;
+    float end_x[2], end_y[2], end_inv_w[2], ts[2] = { t0, t1 };
+    for (int k = 0; k < 2; k++) {
+        float x = a->x + (b->x - a->x) * ts[k], y = a->y + (b->y - a->y) * ts[k], w = a->w + (b->w - a->w) * ts[k];
+        if (!(w > 0.0f)) return;
+        float inv_w = 1.0f / w;
+        end_x[k] = ctx->half_width + x * inv_w * ctx->half_width;
+        end_y[k] = ctx->half_height - y * inv_w * ctx->half_height;
+        end_inv_w[k] = inv_w;
+        if (!isfinite(end_x[k]) || !isfinite(end_y[k]) || !isfinite(inv_w)) return;
+    }
+    float dx = end_x[1] - end_x[0], dy = end_y[1] - end_y[0];
+    const int x_major = fabsf(dx) >= fabsf(dy);
+    const int first = x_major ? dx < 0.0f : dy < 0.0f; /* the end the major axis starts from */
+    float major0 = x_major ? end_x[first] : end_y[first], major1 = x_major ? end_x[!first] : end_y[!first];
+    float minor0 = x_major ? end_y[first] : end_x[first];
+    float length = major1 - major0;
+    if (!(length > 0.0f)) return;
+    float minor_slope = x_major ? dy / dx : dx / dy;
+    float inv_w0 = end_inv_w[first], inv_w_slope = (end_inv_w[!first] - inv_w0) / length;
+    /* centres in [major0, major1) when the line starts at the low end, in (major0, major1] when at the high one */
+    int low = x_major ? 0 : ctx->band_begin, high = x_major ? ctx->width : ctx->band_end;
+    int from_high = first; /* a, the end the line is drawn from, is the high one */
+    int begin = from_high ? floor_int(major0 - 0.5f) + 1 : ceil_int(major0 - 0.5f);
+    int end = from_high ? floor_int(major1 - 0.5f) + 1 : ceil_int(major1 - 0.5f);
+    begin = clamp_int(begin, low, high);
+    end = clamp_int(end, low, high);
+    if (x_major && (ctx->band_begin > 0 || ctx->band_end < ctx->height)) {
+        /* a band walks only the columns whose row can be in it, give or take one; the test below decides */
+        float top = (float)ctx->band_begin - 1.0f, bottom = (float)ctx->band_end + 1.0f;
+        if (minor_slope == 0.0f) {
+            if (!(minor0 >= top && minor0 < bottom)) return;
+        } else {
+            float first_m = major0 - 0.5f + (top - minor0) / minor_slope;
+            float last_m = major0 - 0.5f + (bottom - minor0) / minor_slope;
+            if (first_m > last_m) { float swap = first_m; first_m = last_m; last_m = swap; }
+            if (first_m > (float)begin) begin = floor_int(first_m < (float)end ? first_m : (float)end);
+            if (last_m < (float)end) end = ceil_int(last_m > (float)begin ? last_m : (float)begin) + 1;
+        }
+    }
+    float minor_limit = (float)(x_major ? ctx->height : ctx->width);
+    for (int m = begin; m < end; m++) {
+        float along = (float)m + 0.5f - major0;
+        float minor = minor0 + along * minor_slope;
+        if (!(minor >= 0.0f && minor < minor_limit)) continue;
+        int n = (int)minor;
+        float inv_w = inv_w0 + along * inv_w_slope;
+        if (x_major) {
+            if (n < ctx->band_begin || n >= ctx->band_end) continue;
+            line_pixel(ctx, ls, m, n, inv_w, faces, face_count);
+        } else {
+            line_pixel(ctx, ls, n, m, inv_w, faces, face_count);
+        }
+    }
+}
+
+void r3_draw_lines(r3_context *ctx, const r3_vec3 *points, int line_count, const r3_line_style *style)
+{
+    line_state ls;
+    if (!line_setup(ctx, style, &ls)) return;
+    for (int i = 0; i < line_count; i++) {
+        r3_clip_vertex a, b;
+        to_clip(ctx, points[i * 2], &a);
+        to_clip(ctx, points[i * 2 + 1], &b);
+        draw_clip_line(ctx, &ls, &a, &b, NULL, 0);
+    }
+}
+
+/* A triangle's plane, from its clip positions: with n the normal in (x, y, w) and d = n . a, every point of it has
+   1 / w = (n.x * X + n.y * Y + n.w) / d at normalized screen position X, Y. d is also the triangle's facing,
+   positive towards the camera, as the fill's culling decides it. Returns d; when d is finite and not 0 the plane
+   is filled in, with the depths the triangle has in front of the near plane. */
+static float triangle_face(const r3_context *ctx, const r3_clip_vertex *a, const r3_clip_vertex *b,
+                           const r3_clip_vertex *c, edge_face *face)
+{
+    float e1x = b->x - a->x, e1y = b->y - a->y, e1w = b->w - a->w;
+    float e2x = c->x - a->x, e2y = c->y - a->y, e2w = c->w - a->w;
+    float nx = e1y * e2w - e1w * e2y, ny = e1w * e2x - e1x * e2w, nw = e1x * e2y - e1y * e2x;
+    float d = nx * a->x + ny * a->y + nw * a->w;
+    if (d != 0.0f && isfinite(d)) {
+        float k = 1.0f / d;
+        face->plane[0] = nx * k / ctx->half_width;
+        face->plane[1] = -ny * k / ctx->half_height;
+        face->plane[2] = (nw + ny - nx) * k;
+        const r3_clip_vertex *corner[3] = { a, b, c };
+        face->highest = 0.0f;
+        face->lowest = 1.0f / ctx->near_plane;
+        for (int i = 0; i < 3; i++) {
+            float inv_w = corner[i]->w > ctx->near_plane ? 1.0f / corner[i]->w : 1.0f / ctx->near_plane;
+            if (inv_w > face->highest) face->highest = inv_w;
+            if (inv_w < face->lowest) face->lowest = inv_w;
+        }
+    }
+    return d;
+}
+
+static int plane_valid(float d) { return d != 0.0f && isfinite(d); }
+
+/* whether triangle t draws its edges: not wholly outside the view, and facing the camera unless back faces are
+   drawn too */
+static int wire_drawn(const r3_mesh *mesh, const r3_clip_vertex *vertices, int t, int back_faces, float d)
+{
+    const uint16_t *idx = &mesh->indices[t * 3];
+    if (vertices[idx[0]].outcode & vertices[idx[1]].outcode & vertices[idx[2]].outcode) return 0;
+    return back_faces || d > 0.0f;
+}
+
+/* Whether a triangle in front of the near plane is above or below the band, give or take a row: then none of its
+   edges reaches the band (an edge it shares is not missed: it is not in the band either). Reads the screen
+   positions transform_mesh and r3_draw_mesh_wireframe give the vertices in front of the near plane. */
+static int triangle_misses_band(const r3_context *ctx, const r3_clip_vertex *a, const r3_clip_vertex *b,
+                                const r3_clip_vertex *c)
+{
+    if ((a->outcode | b->outcode | c->outcode) & (1 << PLANE_NEAR)) return 0;
+    float top = a->screen_y, bottom = a->screen_y;
+    if (b->screen_y < top) top = b->screen_y;
+    if (b->screen_y > bottom) bottom = b->screen_y;
+    if (c->screen_y < top) top = c->screen_y;
+    if (c->screen_y > bottom) bottom = c->screen_y;
+    return bottom < (float)ctx->band_begin - 1.0f || top > (float)ctx->band_end + 1.0f;
+}
+
+static void draw_wireframe(r3_context *ctx, const r3_mesh *mesh, const r3_clip_vertex *vertices,
+                           const r3_line_style *style)
+{
+    line_state ls;
+    if (!line_setup(ctx, style, &ls)) return;
+    const int back_faces = style->back_faces;
+    const int32_t *adjacency = mesh->adjacency;
+    const int banded = ctx->band_begin > 0 || ctx->band_end < ctx->height;
+    for (int t = 0; t < mesh->triangle_count; t++) {
+        const uint16_t *idx = &mesh->indices[t * 3];
+        if (banded && triangle_misses_band(ctx, &vertices[idx[0]], &vertices[idx[1]], &vertices[idx[2]])) continue;
+        edge_face own;
+        float d = triangle_face(ctx, &vertices[idx[0]], &vertices[idx[1]], &vertices[idx[2]], &own);
+        if (!wire_drawn(mesh, vertices, t, back_faces, d)) continue;
+        for (int e = 0; e < 3; e++) {
+            const r3_clip_vertex *p = &vertices[idx[e]], *q = &vertices[idx[(e + 1) % 3]];
+            edge_face faces[2];
+            int face_count = 0;
+            if (plane_valid(d)) faces[face_count++] = own;
+            /* With adjacency, an edge that two drawn triangles share is drawn once, by the first of them, so ALPHA
+               and ADD wireframes do not show it twice as strong; its depth test then knows both triangles. */
+            int neighbor = adjacency ? adjacency[t * 3 + e] : -1;
+            if (neighbor >= 0 && (adjacency[neighbor * 3] == t || adjacency[neighbor * 3 + 1] == t ||
+                                  adjacency[neighbor * 3 + 2] == t)) {
+                const uint16_t *n = &mesh->indices[neighbor * 3];
+                edge_face *other = &faces[face_count];
+                float nd = triangle_face(ctx, &vertices[n[0]], &vertices[n[1]], &vertices[n[2]], other);
+                if (wire_drawn(mesh, vertices, neighbor, back_faces, nd)) {
+                    if (neighbor < t) continue;
+                    if (plane_valid(nd)) face_count++;
+                }
+            }
+            draw_clip_line(ctx, &ls, p, q, faces, face_count);
+        }
+    }
+}
+
+void r3_draw_mesh_wireframe(r3_context *ctx, const r3_mesh *mesh, const r3_mat4 *model, const r3_line_style *style)
+{
+    if (mesh->vertex_count > ctx->scratch_capacity) return;
+    for (int i = 0; i < mesh->vertex_count; i++) {
+        r3_clip_vertex *v = &ctx->scratch[i];
+        to_clip(ctx, transform_point(model, mesh->vertices[i].position), v);
+        if (!(v->outcode & (1 << PLANE_NEAR))) {
+            screen_vertex s;
+            project_position(ctx, v, &s);
+            v->screen_x = s.x;
+            v->screen_y = s.y;
+            v->inv_w = s.attr[ATTR_INV_W];
+        }
+    }
+    draw_wireframe(ctx, mesh, ctx->scratch, style);
+}
+
+void r3_draw_prepared_mesh_wireframe(r3_context *ctx, const r3_mesh *mesh, const r3_clip_vertex *vertices,
+                                     const r3_line_style *style)
+{
+    draw_wireframe(ctx, mesh, vertices, style);
+}
+
+void r3_draw_line_2d(r3_context *ctx, int x0, int y0, int x1, int y1, uint16_t color, uint8_t alpha)
+{
+    if (!alpha) return;
+    const uint32_t phase = alpha == 255 ? ctx->blend_phase : ctx->blend_phase++; /* before the band, as for sprites */
+    const int a = unit_256(alpha);
+    int64_t dx = (int64_t)x1 - x0, dy = (int64_t)y1 - y0;
+    const int x_major = (dx < 0 ? -dx : dx) >= (dy < 0 ? -dy : dy);
+    /* from the end with the smaller major coordinate, so that both ways round give the same pixels */
+    if (x_major ? dx < 0 : dy < 0) {
+        int swap = x0; x0 = x1; x1 = swap;
+        swap = y0; y0 = y1; y1 = swap;
+        dx = -dx; dy = -dy;
+    }
+    int64_t major0 = x_major ? x0 : y0, major1 = x_major ? x1 : y1, minor0 = x_major ? y0 : x0;
+    double major_length = (double)(x_major ? dx : dy), minor_length = (double)(x_major ? dy : dx);
+    /* only the part on screen (in the band, for steep lines) is walked: far-off ends cost nothing */
+    int64_t low = x_major ? 0 : ctx->band_begin, high = x_major ? ctx->width - 1 : ctx->band_end - 1;
+    int64_t begin = major0 > low ? major0 : low, end = major1 < high ? major1 : high;
+    for (int64_t m = begin; m <= end; m++) {
+        int64_t minor = minor0; /* at m, rounded half up */
+        if (major_length > 0.0)
+            minor += (int64_t)floor(((double)(m - major0) * minor_length * 2.0 + major_length) / (2.0 * major_length));
+        int64_t x = x_major ? m : minor, y = x_major ? minor : m;
+        if (x < 0 || x >= ctx->width || y < ctx->band_begin || y >= ctx->band_end) continue;
+        uint16_t *pixel = ctx->color + y * ctx->width + x;
+        *pixel = alpha == 255 ? color
+                              : blend_pixel(color, *pixel, a, R3_BLEND_ALPHA, dither[(y + (phase >> 2)) & 3][(x + phase) & 3]);
     }
 }

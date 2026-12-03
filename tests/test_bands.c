@@ -5,7 +5,7 @@
 /*
  * Tests for r3_set_band, the way to draw one frame on several threads: a scene with everything the renderer does
  * (normal maps, mipmaps, fog, alpha cut, glass, additive meshes, stencil shadows, sprites, particles, a translucent
- * rectangle) drawn whole and drawn band by band, each band through a context of its own, must give the same bytes
+ * rectangle, 3D and 2D lines, opaque and additive wireframes) drawn whole and drawn band by band, each band through a context of its own, must give the same bytes
  * in the colour and depth buffers - with r3_draw_mesh in every band, and with the meshes prepared once
  * (r3_prepare_mesh) and drawn from there. The bands are drawn one after another here, which is what threads do too:
  * each band touches only its own rows, and none writes to the prepared vertices.
@@ -37,6 +37,7 @@ static r3_normal_map floor_normals;
 
 static r3_vertex floor_vertices[GRID_VERTICES];
 static uint16_t floor_indices[GRID * GRID * 6];
+static int32_t floor_adjacency[GRID * GRID * 6];
 static float floor_tangents[GRID_VERTICES * 4];
 static r3_vertex cube_vertices[24];
 static uint16_t cube_indices[36];
@@ -217,6 +218,12 @@ static void draw_item(r3_context *ctx, int i, int prepared)
     else r3_draw_mesh(ctx, &items[i].mesh, &items[i].matrix);
 }
 
+static void draw_wireframe(r3_context *ctx, int i, int prepared, const r3_line_style *style)
+{
+    if (prepared) r3_draw_prepared_mesh_wireframe(ctx, &items[i].mesh, items[i].vertices, style);
+    else r3_draw_mesh_wireframe(ctx, &items[i].mesh, &items[i].matrix, style);
+}
+
 /* The whole frame through one context limited to rows begin .. end - 1. particles_prepared: particles from
    r3_emitter_prepare (done by the caller) rather than r3_emitter_draw; meshes_prepared: the meshes from
    prepare_meshes rather than r3_draw_mesh. */
@@ -228,6 +235,12 @@ static void draw_frame(r3_clip_vertex *scratch, int begin, int end, int particle
     draw_item(&ctx, FLOOR_ITEM, meshes_prepared);
     draw_item(&ctx, CUBE_ITEM, meshes_prepared);
     draw_item(&ctx, GRATE_ITEM, meshes_prepared);
+    r3_line_style edges;
+    memset(&edges, 0, sizeof edges);
+    edges.color = r3_rgb565(255, 220, 60);
+    draw_wireframe(&ctx, CUBE_ITEM, meshes_prepared, &edges);
+    r3_vec3 posts[6] = { { -3, -1, -4 }, { -3, 1.5f, -4 }, { 3, -1, -9 }, { 3, 2, -9 }, { -4, 0.5f, -2 }, { 4, 0.2f, -16 } };
+    r3_draw_lines(&ctx, posts, 3, &edges);
 
     r3_draw_shadow_volume(&ctx, &items[CUBE_ITEM].mesh, &items[CUBE_ITEM].matrix, &ctx.lights[0], 30.0f);
     r3_apply_shadows(&ctx);
@@ -242,6 +255,19 @@ static void draw_frame(r3_clip_vertex *scratch, int begin, int end, int particle
     draw_item(&ctx, GLASS_ITEM, meshes_prepared);
     draw_item(&ctx, BEAM_ITEM, meshes_prepared);
     r3_fill_rect(&ctx, 4, 40, 50, 20, r3_rgb565(0, 0, 0), 120);
+
+    r3_line_style glow;
+    memset(&glow, 0, sizeof glow);
+    glow.color = r3_rgb565(40, 120, 255);
+    glow.blend = R3_BLEND_ADD;
+    glow.transparency = 100;
+    draw_wireframe(&ctx, FLOOR_ITEM, meshes_prepared, &glow);
+    glow.blend = R3_BLEND_ALPHA;
+    glow.always_visible = 1;
+    r3_vec3 beams[4] = { { -2, 1.5f, -3 }, { 2, -0.5f, -12 }, { 0.3f, -1, -1.2f }, { 0.1f, 2, -8 } };
+    r3_draw_lines(&ctx, beams, 2, &glow);
+    r3_draw_line_2d(&ctx, 2, 3, 90, 61, r3_rgb565(255, 255, 255), 150);
+    r3_draw_line_2d(&ctx, 70, 0, 60, 63, r3_rgb565(255, 80, 80), 255);
 }
 
 /* once per frame, before the bands: sorts the smoke far to near for the camera draw_frame uses */
@@ -269,6 +295,7 @@ int main(int argc, char **argv)
     build_items();
     r3_mesh_build_tangents(&items[FLOOR_ITEM].mesh, floor_tangents);
     r3_mesh_build_adjacency(&items[CUBE_ITEM].mesh, cube_adjacency);
+    r3_mesh_build_adjacency(&items[FLOOR_ITEM].mesh, floor_adjacency);
 
     /* the frame as one context draws it */
     draw_frame(scratch_a, 0, H, 0, 0);

@@ -17,6 +17,7 @@ What it shows:
   lighting it up; its distance is on a slider
 - dynamic lights: the fire, an orbiting blue lamp, moonlight and a lantern that follows the camera
 - the immediate-mode UI, usable with the mouse or the keyboard
+- a wireframe over the whole scene (X), with the point lights marked by crosses seen through the walls
 - the internal resolution, switchable while the demo runs, from 320x180 up to 1920x1080
 - every core drawing: the threads share the vertex work of the frame, then each draws a band of rows, with the
   same pixels as one thread (3.3 times faster at 320x180, 5.4 times at 1920x1080 on 8 cores / 16 threads)
@@ -48,7 +49,7 @@ can also live anywhere else.
 | Right mouse + move | Look around (stops the camera tour) |
 | W A S D, Q E, wheel | Fly (hold Shift to go faster) |
 | 1 to 6 | Resolution: 320x180, 480x270, 640x360, 960x540, 1280x720, 1920x1080 |
-| N / M / F / J / V / H / P / L / T | Normal maps / mipmaps / fog / threads / vsync / shadows / particles / lantern / camera tour |
+| N / M / F / J / V / H / P / L / T / X | Normal maps / mipmaps / fog / threads / vsync / shadows / particles / lantern / camera tour / wireframe |
 | Arrow keys, Enter | Move between and change the UI widgets |
 | F12 | Save a BMP screenshot next to the exe |
 | Esc | Quit |
