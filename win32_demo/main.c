@@ -169,6 +169,7 @@ static void make_cube(cube *c, surface *s)
     c->mesh.texture = &s->texture;
     r3_mesh_build_adjacency(&c->mesh, c->adjacency);
     r3_mesh_build_tangents(&c->mesh, c->tangents);
+    r3_mesh_build_bounds(&c->mesh); /* out of view, the crate and the floating cube are skipped whole */
     c->mesh.normal_map = &s->normals;
     c->mesh.tangents = c->tangents;
 }
@@ -505,6 +506,9 @@ static void prepare_frame(float t)
     const uint16_t haze = r3_rgb565(26, 30, 44);
     if (settings.fog) r3_set_fog(&ctx, haze, settings.fog_distance * 0.25f, settings.fog_distance);
     else r3_set_fog(&ctx, 0, 0.0f, 0.0f);
+    /* past the fog's end everything is haze, the colour the sky is cleared to: a far plane there leaves out only
+       what would be drawn in fog colour (and the shadows on it). Without fog there is no far plane. */
+    r3_set_far_plane(&ctx, settings.fog ? settings.fog_distance : 0.0f);
     frame.clear_color = settings.fog ? haze : r3_rgb565(10, 12, 20);
 
     float spin = settings.animate ? t * 0.5f : 0.0f;

@@ -379,6 +379,7 @@ int r3i_finish(r3i_builder *b, r3_model *model, const char **strings)
             r3_mesh_build_tangents(mesh, own);
             mesh->tangents = own;
         }
+        r3_mesh_build_bounds(mesh);
         mesh_material[i] = source->material;
         if (mesh->vertex_count > max_vertex_count) max_vertex_count = mesh->vertex_count;
     }

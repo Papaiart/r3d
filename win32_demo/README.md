@@ -14,7 +14,8 @@ What it shows:
 - mipmaps on every texture, normal map and the particles, so distant walls and floors do not shimmer; the grate
   keeps its bars in the distance (its levels are built for its alpha cut)
 - distance fog: a night haze the far walls fade into, while the fire and sparks fade out of it instead of
-  lighting it up; its distance is on a slider
+  lighting it up; its distance is on a slider, and the far plane follows it, so nothing past the fog is drawn
+- meshes out of view skipped whole by their bounding spheres: the crate, the floating cube, Suzanne and the level's meshes
 - dynamic lights: the fire, an orbiting blue lamp, moonlight and a lantern that follows the camera
 - the immediate-mode UI, usable with the mouse or the keyboard
 - a wireframe over the whole scene (X), with the point lights marked by crosses seen through the walls

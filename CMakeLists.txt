@@ -91,6 +91,10 @@ if(R3D_BUILD_TESTS)
     target_link_libraries(r3d_test_lines PRIVATE r3d)
     add_test(NAME r3d_lines COMMAND r3d_test_lines ${R3D_TEST_OUTPUT})
 
+    add_executable(r3d_test_culling tests/test_culling.c)
+    target_link_libraries(r3d_test_culling PRIVATE r3d)
+    add_test(NAME r3d_culling COMMAND r3d_test_culling ${R3D_TEST_OUTPUT})
+
     add_executable(r3d_test_ui tests/test_ui.c)
     target_link_libraries(r3d_test_ui PRIVATE r3d)
     add_test(NAME r3d_ui COMMAND r3d_test_ui ${R3D_TEST_OUTPUT})

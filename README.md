@@ -15,7 +15,8 @@ browser, on a handheld, a microcontroller with an FPU or a homebrew console ([do
 
 ## Features
 
-- Perspective-correct textured triangles, a 16-bit depth buffer, near and frustum clipping
+- Perspective-correct textured triangles, a 16-bit depth buffer, near, far and frustum clipping, and meshes out of
+  view skipped whole by their bounding spheres
 - Mipmaps, chosen per span, also for normal maps and sprites; alpha-cut textures keep their coverage
 - Distance fog per pixel, for meshes and sprites in every blend mode
 - Drawing one frame on several threads in bands of rows, with the same pixels as one thread
@@ -155,6 +156,29 @@ fade out instead, so they do not light the fog up. The blend runs in 32 steps on
 the ordered dither of the blending rounds the steps so they show no bands. The UI and `r3_fill_rect` are not
 fogged. `end <= start` turns fog off, as `r3_init` leaves it; then meshes draw as before, at the same speed. On
 the benchmark scene with fog over most of the floor a frame takes about 17 percent longer.
+
+## Far plane and culling
+
+```c
+r3_set_far_plane(&ctx, 30.0f);         /* nothing further than 30 units is drawn; 0 = no far plane */
+r3_mesh_build_bounds(&mesh);           /* once, for meshes you build yourself; the loaders do it */
+```
+
+Every triangle is clipped against the view: one wholly outside a plane is dropped, one across it is cut. The
+near plane comes with `r3_set_camera`; the far plane is off unless `r3_set_far_plane` sets it, and then triangles
+and lines are cut at it and sprites whose centre is past it are left out. With fog, the fog's end makes a good
+far plane: past it everything is fog colour anyway, so with the background cleared to that colour and the frame
+drawn in the order above (see-through things from far to near) the pixels stay the same and only the time goes
+down. The one difference is shadows: surfaces past the plane are not drawn, so `r3_apply_shadows` no longer
+darkens them in the fog. Shadow volumes themselves are not cut at the far plane, so their stencil counts stay
+closed.
+
+A mesh with bounds (`bounds_center`, `bounds_radius`) is tested as a whole first: when its sphere, placed by the
+model matrix and the camera, is wholly outside the view - beside it, behind the near plane or past the far plane -
+none of its vertices is transformed or lit. The sphere grows with whatever the matrix stretches, scale and shear
+included, so a skipped mesh would not have drawn a pixel: the frame is byte for byte the one drawn without bounds.
+`r3_mesh_build_bounds` fills them in, OBJ, MAP and IQM meshes get them when loaded, and `r3_skin_apply` updates
+them for each pose. A mesh with `bounds_radius` 0, as one written before these fields existed, is never skipped.
 
 ## Several threads
 
@@ -344,9 +368,10 @@ big-endian CPUs and on those that fault on unaligned access.
 
 ## Tests
 
-`ctest` runs eight programs: the loaders against real exporter files plus fuzzing, blending and particles,
+`ctest` runs nine programs: the loaders against real exporter files plus fuzzing, blending and particles,
 normal mapping against plain Lambert, mipmap building and which level each surface reads, fog in every blend mode
-and across a slanted wall, the pixels of lines and wireframes with their clipping and depth tests, a full scene
+and across a slanted wall, the pixels of lines and wireframes with their clipping and depth tests, the far plane
+and thousands of meshes under random matrices drawn with and without their bounds, a full scene
 drawn in bands against the same scene drawn whole, and every UI widget by mouse and by keys. Their expected values are worked
 out by hand, not recorded from the renderer, and each test was checked by breaking the code it guards. To check
 the IQM conventions against the IQM project's own sample, download `mrfixit.iqm` from the

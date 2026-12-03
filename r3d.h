@@ -71,6 +71,12 @@ typedef struct {
        Needs both fields: tangents from r3_mesh_build_tangents, 4 floats per vertex (xyz, w = handedness). */
     const r3_normal_map *normal_map;
     const float *tangents;
+    /* A sphere around every vertex, in the mesh's own space, from r3_mesh_build_bounds (the loaders fill it in).
+       A mesh whose sphere is wholly outside the view - beside it, behind the near plane, past the far plane - is
+       skipped before any vertex is transformed. Radius 0 (as meshes written before these fields existed have)
+       means no bounds: every vertex is transformed, as before. */
+    r3_vec3 bounds_center;
+    float bounds_radius;
 } r3_mesh;
 
 /* A camera-facing square, drawn by r3_draw_sprites: particles, glows, distant foliage. */
@@ -107,6 +113,7 @@ typedef struct {
     int scratch_capacity;
     r3_mat4 view;
     float projection_x, projection_y, near_plane, depth_scale;
+    float far_plane; /* set by r3_set_far_plane; INFINITY while there is none (as r3_init leaves it) */
     r3_vec3 ambient;
     r3_light lights[R3_MAX_LIGHTS];
     int light_count;
@@ -136,6 +143,16 @@ uint16_t r3_rgb565(int r, int g, int b);
 void r3_init(r3_context *ctx, int width, int height, uint16_t *color, uint16_t *depth, uint8_t *stencil,
              r3_clip_vertex *scratch, int scratch_capacity);
 void r3_set_camera(r3_context *ctx, const r3_mat4 *view, float vertical_fov_radians, float near_plane);
+/*
+ * Nothing further than far_plane (depth along the view direction, in world units, like the near plane) is drawn:
+ * triangles and lines are cut at it, sprites whose centre is past it are left out, and meshes wholly past it are
+ * skipped (see r3_mesh.bounds_radius). 0, a negative value or INFINITY: no far plane, as r3_init leaves it;
+ * r3_set_camera keeps what was set. With fog, the fog's end is a good far plane: past it everything is fog colour
+ * anyway, so with the background cleared to that colour and the frame drawn in order (opaque first, ALPHA from far
+ * to near) the pixels stay the same, but for shadows: surfaces past the plane are not drawn, so r3_apply_shadows
+ * no longer darkens them. Shadow volumes are not cut, so that the stencil counts stay closed.
+ */
+void r3_set_far_plane(r3_context *ctx, float far_plane);
 void r3_clear(r3_context *ctx, uint16_t clear_color);
 /*
  * Distance fog: from start to end (depth along the view direction, in world units) every mesh and sprite drawn
@@ -156,6 +173,8 @@ void r3_set_fog(r3_context *ctx, uint16_t color, float start, float end);
 void r3_set_band(r3_context *ctx, int y_begin, int y_end);
 
 void r3_mesh_build_adjacency(r3_mesh *mesh, int32_t *adjacency);
+/* Sets bounds_center and bounds_radius from the vertices. Again after moving them (r3_skin_apply does). */
+void r3_mesh_build_bounds(r3_mesh *mesh);
 /* Per-vertex tangents for normal mapping, 4 floats per vertex, from the positions, normals and texture
    coordinates (mirrored UVs get w = -1). Set mesh->tangents to the result. */
 void r3_mesh_build_tangents(const r3_mesh *mesh, float *tangents);

@@ -519,4 +519,6 @@ void r3_skin_apply(r3_skin_instance *instance)
             o[3] = t[3];
         }
     }
+    /* the pose moved the vertices: bounds from the bind pose could leave out a raised arm */
+    for (int i = 0; i < skin->model.mesh_count; i++) r3_mesh_build_bounds(&instance->meshes[i]);
 }

@@ -12,7 +12,8 @@ enum {
     ATTR_DIFFUSE_R = ATTR_BASIC_COUNT, ATTR_DIFFUSE_G, ATTR_DIFFUSE_B, ATTR_SLOPE_U, ATTR_SLOPE_V,
     ATTR_COUNT
 };
-enum { PLANE_NEAR, PLANE_RIGHT, PLANE_LEFT, PLANE_TOP, PLANE_BOTTOM, PLANE_COUNT };
+enum { PLANE_NEAR, PLANE_RIGHT, PLANE_LEFT, PLANE_TOP, PLANE_BOTTOM, PLANE_FAR, PLANE_COUNT };
+#define ALL_PLANES ((1 << PLANE_COUNT) - 1)
 
 #define MAX_POLYGON_VERTICES (3 + PLANE_COUNT)
 #define FIXED_ONE 65536.0f
@@ -261,6 +262,7 @@ void r3_init(r3_context *ctx, int width, int height, uint16_t *color, uint16_t *
     ctx->band_end = height;
     r3_mat4 identity = r3_mat4_identity();
     r3_set_camera(ctx, &identity, 1.0f, 0.1f);
+    ctx->far_plane = INFINITY;
 }
 
 void r3_set_camera(r3_context *ctx, const r3_mat4 *view, float vertical_fov_radians, float near_plane)
@@ -270,6 +272,11 @@ void r3_set_camera(r3_context *ctx, const r3_mat4 *view, float vertical_fov_radi
     ctx->projection_x = ctx->projection_y * (float)ctx->height / (float)ctx->width;
     ctx->near_plane = near_plane;
     ctx->depth_scale = near_plane * 65000.0f * (float)(1 << DEPTH_SHIFT);
+}
+
+void r3_set_far_plane(r3_context *ctx, float far_plane)
+{
+    ctx->far_plane = far_plane > 0.0f ? far_plane : INFINITY; /* NaN too: no plane */
 }
 
 void r3_set_fog(r3_context *ctx, uint16_t color, float start, float end)
@@ -328,10 +335,11 @@ void r3_clear(r3_context *ctx, uint16_t clear_color)
     if (ctx->stencil) memset(ctx->stencil + first, 0, count);
 }
 
-static float plane_distance(const r3_clip_vertex *v, int plane, float near_plane)
+static float plane_distance(const r3_context *ctx, const r3_clip_vertex *v, int plane)
 {
     switch (plane) {
-    case PLANE_NEAR:  return v->w - near_plane;
+    case PLANE_NEAR:  return v->w - ctx->near_plane;
+    case PLANE_FAR:   return ctx->far_plane - v->w; /* with no far plane (INFINITY) nothing is past it */
     case PLANE_RIGHT: return v->w - v->x;
     case PLANE_LEFT:  return v->w + v->x;
     case PLANE_TOP:   return v->w - v->y;
@@ -347,7 +355,7 @@ static void to_clip(const r3_context *ctx, r3_vec3 world, r3_clip_vertex *out)
     out->w = -view.z;
     out->outcode = 0;
     for (int plane = 0; plane < PLANE_COUNT; plane++)
-        if (plane_distance(out, plane, ctx->near_plane) < 0.0f) out->outcode |= (uint8_t)(1 << plane);
+        if (plane_distance(ctx, out, plane) < 0.0f) out->outcode |= (uint8_t)(1 << plane);
 }
 
 static void lerp_clip_vertex(const r3_clip_vertex *a, const r3_clip_vertex *b, float t, r3_clip_vertex *out)
@@ -364,8 +372,8 @@ static int clip_polygon(const r3_context *ctx, const r3_clip_vertex *in, int cou
     int out_count = 0;
     for (int i = 0; i < count; i++) {
         const r3_clip_vertex *a = &in[i], *b = &in[(i + 1) % count];
-        float distance_a = plane_distance(a, plane, ctx->near_plane);
-        float distance_b = plane_distance(b, plane, ctx->near_plane);
+        float distance_a = plane_distance(ctx, a, plane);
+        float distance_b = plane_distance(ctx, b, plane);
         if (distance_a >= 0.0f) out[out_count++] = *a;
         if ((distance_a >= 0.0f) != (distance_b >= 0.0f))
             lerp_clip_vertex(a, b, distance_a / (distance_a - distance_b), &out[out_count++]);
@@ -975,6 +983,35 @@ static void transform_mesh(const r3_context *ctx, const r3_mesh *mesh, const r3_
     }
 }
 
+/* Whether a mesh's bounding sphere, placed by model and the camera, is wholly outside one of the view's planes:
+   then every triangle of it is, and none of its vertices need transforming. 0 also for a mesh without bounds. */
+static int mesh_outside(const r3_context *ctx, const r3_mesh *mesh, const r3_mat4 *model)
+{
+    float radius = mesh->bounds_radius;
+    if (!(radius > 0.0f)) return 0; /* no bounds, or NaN */
+    r3_vec3 c = transform_point(&ctx->view, transform_point(model, mesh->bounds_center));
+    /* The radius grows by the most view * model stretches any direction: the square root of the largest
+       eigenvalue of A^T A, A its linear part, which is at most A^T A's largest absolute row sum - exact when the
+       columns of A are at right angles, as rotations and scales make them, and never too small under shear. */
+    const float *m = model->m;
+    r3_vec3 column[3];
+    for (int k = 0; k < 3; k++)
+        column[k] = transform_direction(&ctx->view, r3_vec3_make(m[k * 4], m[k * 4 + 1], m[k * 4 + 2]));
+    float stretch = 0.0f;
+    for (int i = 0; i < 3; i++) {
+        float row = fabsf(dot(column[i], column[0])) + fabsf(dot(column[i], column[1])) + fabsf(dot(column[i], column[2]));
+        if (row > stretch) stretch = row;
+    }
+    float r = radius * sqrtf(stretch);
+    /* signed distances to the planes of to_clip, in view space units: (w - x) / sqrt(1 + projection_x^2), ... */
+    float w = -c.z, x = c.x * ctx->projection_x, y = c.y * ctx->projection_y;
+    float side_x = r * sqrtf(1.0f + ctx->projection_x * ctx->projection_x);
+    float side_y = r * sqrtf(1.0f + ctx->projection_y * ctx->projection_y);
+    /* written so that NaN anywhere keeps the mesh */
+    return w - ctx->near_plane < -r || ctx->far_plane - w < -r || w - x < -side_x || w + x < -side_x ||
+           w - y < -side_y || w + y < -side_y;
+}
+
 /* For a triangle that needs no clipping: its corners on screen (as project_position puts them), and whether it
    draws nothing in rows begin .. end - 1 - off them, or facing away. These are draw_triangle's own tests. */
 static int unclipped_hidden(const r3_clip_vertex *const corner[3], screen_vertex screen[3], int begin, int end)
@@ -1053,6 +1090,10 @@ void r3_draw_mesh(r3_context *ctx, const r3_mesh *mesh, const r3_mat4 *model)
 {
     if (mesh->vertex_count > ctx->scratch_capacity) return;
     if (mesh->blend != R3_BLEND_OPAQUE && mesh->transparency == 255) return; /* invisible: skip the vertices too */
+    if (mesh_outside(ctx, mesh, model)) {
+        if (mesh->blend != R3_BLEND_OPAQUE) ctx->blend_phase++; /* as raster_mesh would: what follows dithers the same */
+        return;
+    }
     transform_mesh(ctx, mesh, model, ctx->scratch);
     /* Lighting is most of a vertex's cost, so it waits for the first drawn triangle that needs the vertex:
        triangles outside the view, facing away or outside the band never pay for it. */
@@ -1061,6 +1102,15 @@ void r3_draw_mesh(r3_context *ctx, const r3_mesh *mesh, const r3_mat4 *model)
 
 void r3_prepare_mesh(const r3_context *ctx, const r3_mesh *mesh, const r3_mat4 *model, r3_clip_vertex *vertices)
 {
+    if (mesh_outside(ctx, mesh, model)) {
+        /* outside every plane: each triangle is dropped at its first test, by the fill and by the wireframe */
+        memset(vertices, 0, (size_t)mesh->vertex_count * sizeof *vertices);
+        for (int i = 0; i < mesh->vertex_count; i++) {
+            vertices[i].outcode = ALL_PLANES;
+            vertices[i].lit = 1;
+        }
+        return;
+    }
     transform_mesh(ctx, mesh, model, vertices);
     light_mesh(ctx, mesh, model, vertices, 0, ctx->height);
 }
@@ -1068,6 +1118,35 @@ void r3_prepare_mesh(const r3_context *ctx, const r3_mesh *mesh, const r3_mat4 *
 void r3_draw_prepared_mesh(r3_context *ctx, const r3_mesh *mesh, const r3_clip_vertex *vertices)
 {
     raster_mesh(ctx, mesh, vertices, NULL);
+}
+
+void r3_mesh_build_bounds(r3_mesh *mesh)
+{
+    mesh->bounds_center = r3_vec3_make(0.0f, 0.0f, 0.0f);
+    mesh->bounds_radius = 0.0f;
+    if (mesh->vertex_count <= 0) return;
+    /* the middle of the box around the vertices, and the farthest vertex from it */
+    r3_vec3 low = mesh->vertices[0].position, high = low;
+    for (int i = 1; i < mesh->vertex_count; i++) {
+        r3_vec3 p = mesh->vertices[i].position;
+        if (p.x < low.x) low.x = p.x;
+        if (p.y < low.y) low.y = p.y;
+        if (p.z < low.z) low.z = p.z;
+        if (p.x > high.x) high.x = p.x;
+        if (p.y > high.y) high.y = p.y;
+        if (p.z > high.z) high.z = p.z;
+    }
+    r3_vec3 center = scale(add(low, high), 0.5f);
+    float farthest = 0.0f;
+    for (int i = 0; i < mesh->vertex_count; i++) {
+        r3_vec3 d = sub(mesh->vertices[i].position, center);
+        float d2 = dot(d, d);
+        /* a NaN sticks: it makes the radius NaN, and the mesh is never skipped */
+        if (!(d2 <= farthest) && farthest == farthest) farthest = d2;
+    }
+    mesh->bounds_center = center;
+    /* a little more, so that rounding in the test never leaves a vertex outside */
+    mesh->bounds_radius = sqrtf(farthest) * 1.0001f + 1e-6f;
 }
 
 static int same_position(r3_vec3 a, r3_vec3 b) { return a.x == b.x && a.y == b.y && a.z == b.z; }
@@ -1114,6 +1193,10 @@ void r3_draw_shadow_volume(r3_context *ctx, const r3_mesh *mesh, const r3_mat4 *
         r3_vec3 away = is_point ? r3_vec3_normalize(sub(world, light->position)) : direction;
         to_clip(ctx, world, &scratch[i * 2]);
         to_clip(ctx, add(world, scale(away, extrusion)), &scratch[i * 2 + 1]);
+        /* not cut at the far plane: the volumes count where they are behind the surface, so the far end, past
+           the plane, is what closes them */
+        scratch[i * 2].outcode &= (uint8_t)~(1 << PLANE_FAR);
+        scratch[i * 2 + 1].outcode &= (uint8_t)~(1 << PLANE_FAR);
     }
 
     raster_state rs = { &white_texture, &black_texture, 1, 1, R3_BLEND_OPAQUE, 0, 256, NULL, 0, 0, { { 0 } }, { 0 },
@@ -1184,6 +1267,8 @@ void r3_draw_sprites(r3_context *ctx, const r3_sprite *sprites, int count, const
 
         uint16_t z = (uint16_t)((uint32_t)(inv_w * ctx->depth_scale) >> DEPTH_SHIFT);
         const uint32_t phase = ctx->blend_phase++; /* before the band: every band must count the same sprites */
+        /* past the far plane only after the count, so that the sprites after it dither as they would without it */
+        if (w > ctx->far_plane) continue;
         if (y_begin < ctx->band_begin) y_begin = ctx->band_begin;
         if (y_end > ctx->band_end) y_end = ctx->band_end;
         if (y_begin >= y_end) continue;
@@ -1549,7 +1634,7 @@ static void draw_clip_line(r3_context *ctx, const line_state *ls, const r3_clip_
     uint8_t crossed = a->outcode | b->outcode;
     for (int plane = 0; plane < PLANE_COUNT; plane++) {
         if (!(crossed & (1 << plane))) continue;
-        float da = plane_distance(a, plane, ctx->near_plane), db = plane_distance(b, plane, ctx->near_plane);
+        float da = plane_distance(ctx, a, plane), db = plane_distance(ctx, b, plane);
         float t = da / (da - db);
         if (da < 0.0f) { if (t > t0) t0 = t; }
         else if (db < 0.0f) { if (t < t1) t1 = t; }
@@ -1716,6 +1801,11 @@ static void draw_wireframe(r3_context *ctx, const r3_mesh *mesh, const r3_clip_v
 void r3_draw_mesh_wireframe(r3_context *ctx, const r3_mesh *mesh, const r3_mat4 *model, const r3_line_style *style)
 {
     if (mesh->vertex_count > ctx->scratch_capacity) return;
+    if (mesh_outside(ctx, mesh, model)) {
+        line_state ls;
+        line_setup(ctx, style, &ls); /* counts the draw, as drawing it would, so what follows dithers the same */
+        return;
+    }
     for (int i = 0; i < mesh->vertex_count; i++) {
         r3_clip_vertex *v = &ctx->scratch[i];
         to_clip(ctx, transform_point(model, mesh->vertices[i].position), v);

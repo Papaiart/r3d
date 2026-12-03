@@ -736,6 +736,18 @@ static void test_iqm(const char *out)
     CHECK(v && vec_close(v->normal, r3_vec3_make(0.70710678f, 0.70710678f, 0.0f), 2e-4f), "bend: normal rotated with the joint");
     const r3_vertex *f = instance_vertex(&instance, &skin, foot);
     CHECK(f && vec_close(f->position, foot, 1e-5f), "bend: root-weighted vertex stays");
+    /* the bounds follow the pose, or the bent tip could be culled while on screen */
+    for (int m = 0; m < instance.skin->model.mesh_count; m++) {
+        const r3_mesh *mesh = &instance.meshes[m];
+        int inside = mesh->bounds_radius > 0.0f;
+        for (int i = 0; i < mesh->vertex_count; i++) {
+            r3_vec3 d = r3_vec3_make(mesh->vertices[i].position.x - mesh->bounds_center.x,
+                                     mesh->vertices[i].position.y - mesh->bounds_center.y,
+                                     mesh->vertices[i].position.z - mesh->bounds_center.z);
+            if (sqrtf(d.x * d.x + d.y * d.y + d.z * d.z) > mesh->bounds_radius) inside = 0;
+        }
+        CHECK(inside, "bend: mesh %d's bounds hold the posed vertices", m);
+    }
 
     /* spin at 0.25 s = frame 1: root turned 90 degrees about file +Z: (0.1, 0.1, 0) -> (-0.1, 0.1, 0) -> engine (-0.1, 0, -0.1) */
     r3_skin_sample(&instance, 1, 0.25f);
