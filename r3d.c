@@ -454,12 +454,64 @@ static void stencil_span(r3_context *ctx, int y, int x_begin, int x_end,
     }
 }
 
+/* a triangle's rows: its top and middle corners and the slopes of its edges, as raster_triangle sorts them */
+typedef struct {
+    float top_x, top_y, mid_x, mid_y;
+    float long_slope, upper_slope, lower_slope;
+    int y_begin, y_end;
+} edge_walk;
+
+/* What shaded_span needs that is the same in every row of a triangle, worked out once: the rows of a detailed
+   scene are a few pixels long, and their setup costs about as much as their pixels. */
+typedef struct {
+    int32_t r_step, g_step, b_step, depth_step;
+    int32_t dr_step, dg_step, db_step, su_step, sv_step;
+    uint32_t texture_u_mask, texture_v_mask, lightmap_u_mask, lightmap_v_mask;
+    uint32_t normal_u_shift, normal_v_shift, normal_u_mask, normal_v_mask;
+    int plain, bumped;
+    float down_u_step, down_v_step;
+} span_constants;
+
+static void span_setup(const r3_context *ctx, const float *dx, const float *dy, const raster_state *rs,
+                       span_constants *k)
+{
+    const uint32_t width_bits = rs->texture->width_bits, height_bits = rs->texture->height_bits;
+    const int opaque = rs->blend == R3_BLEND_OPAQUE && (rs->alpha_cut == 0 || !rs->texture->alpha); /* no cut */
+    const r3_normal_map *normal_map = rs->normal_map;
+    k->r_step = (int32_t)(dx[ATTR_R] * FIXED_ONE);
+    k->g_step = (int32_t)(dx[ATTR_G] * FIXED_ONE);
+    k->b_step = (int32_t)(dx[ATTR_B] * FIXED_ONE);
+    k->depth_step = (int32_t)(dx[ATTR_INV_W] * ctx->depth_scale);
+    k->texture_u_mask = (1u << width_bits) - 1;
+    k->texture_v_mask = (1u << height_bits) - 1;
+    k->lightmap_u_mask = (1u << rs->lightmap->width_bits) - 1;
+    k->lightmap_v_mask = (1u << rs->lightmap->height_bits) - 1;
+    k->plain = opaque && !normal_map;
+    k->bumped = opaque && normal_map;
+    k->dr_step = k->dg_step = k->db_step = k->su_step = k->sv_step = 0;
+    k->normal_u_shift = k->normal_v_shift = k->normal_u_mask = k->normal_v_mask = 0;
+    if (normal_map) {
+        k->normal_u_shift = 16 + width_bits - normal_map->width_bits;
+        k->normal_v_shift = 16 + height_bits - normal_map->height_bits;
+        k->normal_u_mask = (1u << normal_map->width_bits) - 1;
+        k->normal_v_mask = (1u << normal_map->height_bits) - 1;
+        k->dr_step = (int32_t)(dx[ATTR_DIFFUSE_R] * FIXED_ONE);
+        k->dg_step = (int32_t)(dx[ATTR_DIFFUSE_G] * FIXED_ONE);
+        k->db_step = (int32_t)(dx[ATTR_DIFFUSE_B] * FIXED_ONE);
+        k->su_step = (int32_t)(dx[ATTR_SLOPE_U] * FIXED_ONE);
+        k->sv_step = (int32_t)(dx[ATTR_SLOPE_V] * FIXED_ONE);
+    }
+    /* how the mip level's "down" terms change along a row (see shaded_span) */
+    k->down_u_step = dy[ATTR_U] * dx[ATTR_INV_W] - dx[ATTR_U] * dy[ATTR_INV_W];
+    k->down_v_step = dy[ATTR_V] * dx[ATTR_INV_W] - dx[ATTR_V] * dy[ATTR_INV_W];
+}
+
 /* Compiled eight times, with mipped, fogged and lightmapped constants: choosing a level per span makes the texture
    pointer and masks change inside the span loop, fog adds a step to every pixel, and a lightmap a lookup; draws
    without them should not pay. Without a lightmap (the black 1 x 1 default) the lookup would add 0. */
 R3_FORCE_INLINE void shaded_span(r3_context *ctx, int y, int x_begin, int x_end, const float *base,
-                                 const float *dx, const float *dy, const raster_state *rs, const int mipped,
-                                 const int fogged, const int lightmapped)
+                                 const float *dx, const float *dy, const raster_state *rs, const span_constants *k,
+                                 const int mipped, const int fogged, const int lightmapped)
 {
     float px = x_begin + 0.5f, py = y + 0.5f;
     float inv_w = base[ATTR_INV_W] + dx[ATTR_INV_W] * px + dy[ATTR_INV_W] * py;
@@ -471,18 +523,17 @@ R3_FORCE_INLINE void shaded_span(r3_context *ctx, int y, int x_begin, int x_end,
     int32_t r = (int32_t)((base[ATTR_R] + dx[ATTR_R] * px + dy[ATTR_R] * py) * FIXED_ONE);
     int32_t g = (int32_t)((base[ATTR_G] + dx[ATTR_G] * px + dy[ATTR_G] * py) * FIXED_ONE);
     int32_t b = (int32_t)((base[ATTR_B] + dx[ATTR_B] * px + dy[ATTR_B] * py) * FIXED_ONE);
-    int32_t r_step = (int32_t)(dx[ATTR_R] * FIXED_ONE);
-    int32_t g_step = (int32_t)(dx[ATTR_G] * FIXED_ONE);
-    int32_t b_step = (int32_t)(dx[ATTR_B] * FIXED_ONE);
+    const int32_t r_step = k->r_step, g_step = k->g_step, b_step = k->b_step;
 
     uint32_t depth_value = depth_at(ctx, base, dx, dy, px, py);
-    int32_t depth_step = (int32_t)(dx[ATTR_INV_W] * ctx->depth_scale);
+    const int32_t depth_step = k->depth_step;
 
     const int base_width_bits = rs->texture->width_bits, base_height_bits = rs->texture->height_bits;
     const uint16_t *texels = rs->texture->texels, *lumels = rs->lightmap->texels;
-    uint32_t texture_width_bits = (uint32_t)base_width_bits, lightmap_width_bits = rs->lightmap->width_bits;
-    uint32_t texture_u_mask = (1u << texture_width_bits) - 1, texture_v_mask = (1u << base_height_bits) - 1;
-    uint32_t lightmap_u_mask = (1u << lightmap_width_bits) - 1, lightmap_v_mask = (1u << rs->lightmap->height_bits) - 1;
+    uint32_t texture_width_bits = (uint32_t)base_width_bits;
+    const uint32_t lightmap_width_bits = rs->lightmap->width_bits;
+    uint32_t texture_u_mask = k->texture_u_mask, texture_v_mask = k->texture_v_mask;
+    const uint32_t lightmap_u_mask = k->lightmap_u_mask, lightmap_v_mask = k->lightmap_v_mask;
 
     int offset = y * ctx->width + x_begin;
     uint16_t *color = ctx->color + offset;
@@ -494,28 +545,22 @@ R3_FORCE_INLINE void shaded_span(r3_context *ctx, int y, int x_begin, int x_end,
     const r3_blend blend = rs->blend;
     const int alpha_cut = rs->alpha_cut, opacity = rs->opacity;
     const r3_normal_map *normal_map = rs->normal_map;
-    const int plain = blend == R3_BLEND_OPAQUE && (alpha_cut == 0 || !alpha) && !normal_map;
-    const int bumped = blend == R3_BLEND_OPAQUE && (alpha_cut == 0 || !alpha) && normal_map; /* opaque, no cut */
+    const int plain = k->plain, bumped = k->bumped; /* opaque, no cut; without and with a normal map */
 
     /* normal map: sampled with the texture's coordinates, rescaled to its own size */
     const int8_t *normals = NULL;
-    uint32_t normal_u_shift = 0, normal_v_shift = 0, normal_u_mask = 0, normal_v_mask = 0, normal_width_bits = 0;
-    int32_t dr = 0, dg = 0, db = 0, dr_step = 0, dg_step = 0, db_step = 0;
-    int32_t su = 0, sv = 0, su_step = 0, sv_step = 0;
+    uint32_t normal_u_shift = k->normal_u_shift, normal_v_shift = k->normal_v_shift;
+    uint32_t normal_u_mask = k->normal_u_mask, normal_v_mask = k->normal_v_mask, normal_width_bits = 0;
+    int32_t dr = 0, dg = 0, db = 0, su = 0, sv = 0;
+    const int32_t dr_step = k->dr_step, dg_step = k->dg_step, db_step = k->db_step;
+    const int32_t su_step = k->su_step, sv_step = k->sv_step;
     if (normal_map) {
         normals = normal_map->xyz;
         normal_width_bits = normal_map->width_bits;
-        normal_u_shift = 16 + texture_width_bits - normal_map->width_bits;
-        normal_v_shift = 16 + (uint32_t)base_height_bits - normal_map->height_bits;
-        normal_u_mask = (1u << normal_map->width_bits) - 1;
-        normal_v_mask = (1u << normal_map->height_bits) - 1;
 #define START(attr) (int32_t)((base[attr] + dx[attr] * px + dy[attr] * py) * FIXED_ONE)
         dr = START(ATTR_DIFFUSE_R); dg = START(ATTR_DIFFUSE_G); db = START(ATTR_DIFFUSE_B);
         su = START(ATTR_SLOPE_U); sv = START(ATTR_SLOPE_V);
 #undef START
-        dr_step = (int32_t)(dx[ATTR_DIFFUSE_R] * FIXED_ONE); dg_step = (int32_t)(dx[ATTR_DIFFUSE_G] * FIXED_ONE);
-        db_step = (int32_t)(dx[ATTR_DIFFUSE_B] * FIXED_ONE);
-        su_step = (int32_t)(dx[ATTR_SLOPE_U] * FIXED_ONE); sv_step = (int32_t)(dx[ATTR_SLOPE_V] * FIXED_ONE);
     }
     const uint32_t phase = ctx->blend_phase;
     const uint8_t *dither_row = dither[(y + (int)(phase >> 2)) & 3];
@@ -540,15 +585,14 @@ R3_FORCE_INLINE void shaded_span(r3_context *ctx, int y, int x_begin, int x_end,
        screen are far longer than across it, and the longer one alone blurs the floor flat, the way GPUs without
        anisotropic filtering do; the mean keeps the detail across and lets a little aliasing through down. It is
        kept within 8 : 1 of the longer step, so a texture that does not change across at all still gets levels. */
-    float across = 0.0f, down_u = 0.0f, down_v = 0.0f, down_u_step = 0.0f, down_v_step = 0.0f;
+    float across = 0.0f, down_u = 0.0f, down_v = 0.0f;
+    const float down_u_step = k->down_u_step, down_v_step = k->down_v_step;
     if (mipped) {
         float across_u = dx[ATTR_U] * inv_w - u_over_w * dx[ATTR_INV_W];
         float across_v = dx[ATTR_V] * inv_w - v_over_w * dx[ATTR_INV_W];
         across = across_u * across_u + across_v * across_v;
         down_u = dy[ATTR_U] * inv_w - u_over_w * dy[ATTR_INV_W];
         down_v = dy[ATTR_V] * inv_w - v_over_w * dy[ATTR_INV_W];
-        down_u_step = dy[ATTR_U] * dx[ATTR_INV_W] - dx[ATTR_U] * dy[ATTR_INV_W];
-        down_v_step = dy[ATTR_V] * dx[ATTR_INV_W] - dx[ATTR_V] * dy[ATTR_INV_W];
     }
 
     /* fog: exact at the ends of each span, a straight line between them, like the texture coordinates */
@@ -664,29 +708,39 @@ R3_FORCE_INLINE void shaded_span(r3_context *ctx, int y, int x_begin, int x_end,
             }
         } else if (bumped) {
             /* the common normal-mapped wall: as below, without the alpha and blend tests */
-            for (int i = 0; i < n; i++) {
-                uint16_t z = (uint16_t)(depth_value >> DEPTH_SHIFT);
-                if (z > *depth) {
-                    *depth = z;
-                    uint16_t texel = texels[TEXEL_INDEX], lit;
-                    const int8_t *texel_normal = normals + 3 * ((((uint32_t)v >> normal_v_shift) & normal_v_mask) << normal_width_bits |
-                                                     (((uint32_t)u >> normal_u_shift) & normal_u_mask));
-                    int tilt = ((texel_normal[2] * 256 + texel_normal[0] * (su >> 8) +
-                                 texel_normal[1] * (sv >> 8)) * 516 + 32768) >> 16;
-                    tilt = clamp_int(tilt, 0, 1024);
-                    LIT(texel, ((dr >> 16) * tilt) >> 8, ((dg >> 16) * tilt) >> 8, ((db >> 16) * tilt) >> 8);
-                    if (fogged)
-                        lit = fog_pixel(lit, fog >> 16, fog_target, dither_row[(dither_x + (int)(color - span_start)) & 3]);
-                    *color = lit;
-                }
-                u += u_step; v += v_step;
-                if (lightmapped) { lu += lu_step; lv += lv_step; }
-                r += r_step; g += g_step; b += b_step;
-                dr += dr_step; dg += dg_step; db += db_step; su += su_step; sv += sv_step;
-                if (fogged) fog += fog_step;
-                depth_value += (uint32_t)depth_step;
-                color++; depth++;
+#define BUMPED_PIXELS(normal_index)                                                                                  \
+    for (int i = 0; i < n; i++) {                                                                                    \
+        uint16_t z = (uint16_t)(depth_value >> DEPTH_SHIFT);                                                         \
+        if (z > *depth) {                                                                                            \
+            *depth = z;                                                                                              \
+            uint32_t index = TEXEL_INDEX;                                                                            \
+            uint16_t texel = texels[index], lit;                                                                     \
+            const int8_t *texel_normal = normals + 3 * (normal_index);                                               \
+            int tilt = ((texel_normal[2] * 256 + texel_normal[0] * (su >> 8) +                                       \
+                         texel_normal[1] * (sv >> 8)) * 516 + 32768) >> 16;                                          \
+            tilt = clamp_int(tilt, 0, 1024);                                                                         \
+            LIT(texel, ((dr >> 16) * tilt) >> 8, ((dg >> 16) * tilt) >> 8, ((db >> 16) * tilt) >> 8);                \
+            if (fogged)                                                                                              \
+                lit = fog_pixel(lit, fog >> 16, fog_target, dither_row[(dither_x + (int)(color - span_start)) & 3]); \
+            *color = lit;                                                                                            \
+        }                                                                                                            \
+        u += u_step; v += v_step;                                                                                    \
+        if (lightmapped) { lu += lu_step; lv += lv_step; }                                                           \
+        r += r_step; g += g_step; b += b_step;                                                                       \
+        dr += dr_step; dg += dg_step; db += db_step; su += su_step; sv += sv_step;                                   \
+        if (fogged) fog += fog_step;                                                                                 \
+        depth_value += (uint32_t)depth_step;                                                                         \
+        color++; depth++;                                                                                            \
+    }
+            /* A normal map of the texture's size (at the levels in use) is read at the texel's own index: shifts
+               of 16 make the normal map's widths and masks the texture's. */
+            if (normal_u_shift == 16 && normal_v_shift == 16) {
+                BUMPED_PIXELS(index)
+            } else {
+                BUMPED_PIXELS((((uint32_t)v >> normal_v_shift) & normal_v_mask) << normal_width_bits |
+                              (((uint32_t)u >> normal_u_shift) & normal_u_mask))
             }
+#undef BUMPED_PIXELS
         } else {
             /* alpha cut, ALPHA and ADD: the texel's alpha decides before anything is written */
             for (int i = 0; i < n; i++) {
@@ -738,11 +792,29 @@ R3_FORCE_INLINE void shaded_span(r3_context *ctx, int y, int x_begin, int x_end,
     }
 }
 
+/* the pixels x_begin .. x_end - 1 of row y that the triangle covers; 0 when there are none */
+R3_FORCE_INLINE int row_extent(const edge_walk *e, int y, int width, int *x_begin, int *x_end)
+{
+    float yc = y + 0.5f;
+    float long_x = e->top_x + e->long_slope * (yc - e->top_y);
+    float short_x = yc < e->mid_y ? e->top_x + e->upper_slope * (yc - e->top_y) : e->mid_x + e->lower_slope * (yc - e->mid_y);
+    float left = long_x < short_x ? long_x : short_x;
+    float right = long_x < short_x ? short_x : long_x;
+    *x_begin = clamp_int(ceil_int(left - 0.5f), 0, width);
+    *x_end = clamp_int(ceil_int(right - 0.5f), 0, width);
+    return *x_begin < *x_end;
+}
+
+/* Every row of a triangle, in one call: the variant's constants and the span_constants stay put from row to row. */
 #define SHADED_SPAN_VARIANT(name, mipped, fogged, lightmapped)                                                     \
-    static void name(r3_context *ctx, int y, int x_begin, int x_end, const float *base, const float *dx,          \
-                     const float *dy, const raster_state *rs)                                                    \
+    static void name(r3_context *ctx, const edge_walk *walk, const float *base, const float *dx, const float *dy, \
+                     const raster_state *rs, const span_constants *k)                                            \
     {                                                                                                            \
-        shaded_span(ctx, y, x_begin, x_end, base, dx, dy, rs, mipped, fogged, lightmapped);                      \
+        for (int y = walk->y_begin; y < walk->y_end; y++) {                                                      \
+            int x_begin, x_end;                                                                                  \
+            if (row_extent(walk, y, ctx->width, &x_begin, &x_end))                                               \
+                shaded_span(ctx, y, x_begin, x_end, base, dx, dy, rs, k, mipped, fogged, lightmapped);           \
+        }                                                                                                        \
     }
 SHADED_SPAN_VARIANT(span_000, 0, 0, 0)
 SHADED_SPAN_VARIANT(span_001, 0, 0, 1)
@@ -754,8 +826,8 @@ SHADED_SPAN_VARIANT(span_110, 1, 1, 0)
 SHADED_SPAN_VARIANT(span_111, 1, 1, 1)
 #undef SHADED_SPAN_VARIANT
 
-typedef void (*span_function)(r3_context *, int, int, int, const float *, const float *, const float *,
-                              const raster_state *);
+typedef void (*span_function)(r3_context *, const edge_walk *, const float *, const float *, const float *,
+                              const raster_state *, const span_constants *);
 /* indexed by mipped * 4 + fogged * 2 + lightmapped */
 static const span_function span_variants[8] = { span_000, span_001, span_010, span_011,
                                                 span_100, span_101, span_110, span_111 };
@@ -780,28 +852,28 @@ static void raster_triangle(r3_context *ctx, const screen_vertex *v0, const scre
     if (bottom->y < top->y) { swap = top; top = bottom; bottom = swap; }
     if (bottom->y < mid->y) { swap = mid; mid = bottom; bottom = swap; }
 
-    int y_begin = clamp_int(ceil_int(top->y - 0.5f), ctx->band_begin, ctx->band_end);
-    int y_end = clamp_int(ceil_int(bottom->y - 0.5f), ctx->band_begin, ctx->band_end);
-    if (y_begin >= y_end) return;
+    edge_walk walk;
+    walk.y_begin = clamp_int(ceil_int(top->y - 0.5f), ctx->band_begin, ctx->band_end);
+    walk.y_end = clamp_int(ceil_int(bottom->y - 0.5f), ctx->band_begin, ctx->band_end);
+    if (walk.y_begin >= walk.y_end) return;
 
-    const int mipped = rs->texture_levels > 0 || rs->normal_levels > 0;
-    const span_function span = span_variants[mipped * 4 + (rs->fogged != 0) * 2 + (rs->lightmap != &black_texture)];
-    float long_slope = (bottom->x - top->x) / (bottom->y - top->y);
-    float upper_slope = mid->y > top->y ? (mid->x - top->x) / (mid->y - top->y) : 0.0f;
-    float lower_slope = bottom->y > mid->y ? (bottom->x - mid->x) / (bottom->y - mid->y) : 0.0f;
+    walk.top_x = top->x; walk.top_y = top->y; walk.mid_x = mid->x; walk.mid_y = mid->y;
+    walk.long_slope = (bottom->x - top->x) / (bottom->y - top->y);
+    walk.upper_slope = mid->y > top->y ? (mid->x - top->x) / (mid->y - top->y) : 0.0f;
+    walk.lower_slope = bottom->y > mid->y ? (bottom->x - mid->x) / (bottom->y - mid->y) : 0.0f;
 
-    for (int y = y_begin; y < y_end; y++) {
-        float yc = y + 0.5f;
-        float long_x = top->x + long_slope * (yc - top->y);
-        float short_x = yc < mid->y ? top->x + upper_slope * (yc - top->y) : mid->x + lower_slope * (yc - mid->y);
-        float left = long_x < short_x ? long_x : short_x;
-        float right = long_x < short_x ? short_x : long_x;
-        int x_begin = clamp_int(ceil_int(left - 0.5f), 0, ctx->width);
-        int x_end = clamp_int(ceil_int(right - 0.5f), 0, ctx->width);
-        if (x_begin >= x_end) continue;
-        if (rs->stencil_mode) stencil_span(ctx, y, x_begin, x_end, base, dx, dy, stencil_delta);
-        else span(ctx, y, x_begin, x_end, base, dx, dy, rs);
+    if (rs->stencil_mode) {
+        for (int y = walk.y_begin; y < walk.y_end; y++) {
+            int x_begin, x_end;
+            if (row_extent(&walk, y, ctx->width, &x_begin, &x_end))
+                stencil_span(ctx, y, x_begin, x_end, base, dx, dy, stencil_delta);
+        }
+        return;
     }
+    const int mipped = rs->texture_levels > 0 || rs->normal_levels > 0;
+    span_constants k;
+    span_setup(ctx, dx, dy, rs, &k);
+    span_variants[mipped * 4 + (rs->fogged != 0) * 2 + (rs->lightmap != &black_texture)](ctx, &walk, base, dx, dy, rs, &k);
 }
 
 /* twice the signed area on screen; negative faces the camera */
