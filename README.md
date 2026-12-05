@@ -7,7 +7,7 @@ OBJ model, fire, smoke and sparks](docs/images/hero.png)
 
 *A level loaded from a Quake `.map` file, drawn by R3D at 480 x 270 in RGB565 (shown at 2x): normal-mapped
 walls and floor, an alpha-cut grate, a glass pane, Blender's Suzanne from an OBJ, a crate, fire, smoke and
-sparks. One frame takes about 8 ms on one core of a desktop CPU. Rendered by [examples/showcase.c](examples/showcase.c).*
+sparks. One frame takes about 3.3 ms on one core of a desktop CPU. Rendered by [examples/showcase.c](examples/showcase.c).*
 
 R3D draws into a 16-bit colour buffer that you own and copy to the screen however your platform does it. It
 allocates nothing, does no I/O and needs only the C standard library, so the same code runs on a PC, in a
@@ -376,6 +376,16 @@ for (int i = 0; i < skin.model.mesh_count; i++) r3_draw_mesh(&ctx, &hero.meshes[
 The loaders allocate through `R3D_REALLOC` / `R3D_FREE` (`realloc` and `free` by default); define both when
 compiling the loader files to use your own heap. Binary input is read byte by byte, so files load the same on
 big-endian CPUs and on those that fault on unaligned access.
+
+## Performance
+
+Version 0.2.0 draws the showcase frame in 3.3 ms instead of 5.25 ms on one core, 37% less, and the Win32 demo
+6 to 13% faster on one thread, more at higher resolutions. Four of the five changes keep every pixel the same; the
+fifth draws smoke at half resolution (`r3_draw_sprites_lowres`). Eleven ideas from the demoscene and classic
+software renderers were tried along the way, each one measured; those that did not pay off were left out.
+
+[<img src="docs/images/performance_0.2.0.jpg" width="420" alt="R3D 0.2.0 performance: the showcase frame 37%
+faster step by step, the Win32 demo by resolution, and the eleven ideas tried, kept or dropped">](docs/images/performance_0.2.0.jpg)
 
 ## Tests
 
