@@ -511,7 +511,7 @@ static void span_setup(const r3_context *ctx, const float *dx, const float *dy, 
    without them should not pay. Without a lightmap (the black 1 x 1 default) the lookup would add 0. */
 R3_FORCE_INLINE void shaded_span(r3_context *ctx, int y, int x_begin, int x_end, const float *base,
                                  const float *dx, const float *dy, const raster_state *rs, const span_constants *k,
-                                 const int mipped, const int fogged, const int lightmapped)
+                                 const int mipped, const int fogged, const int lightmapped, const int square_bits)
 {
     float px = x_begin + 0.5f, py = y + 0.5f;
     float inv_w = base[ATTR_INV_W] + dx[ATTR_INV_W] * px + dy[ATTR_INV_W] * py;
@@ -561,6 +561,16 @@ R3_FORCE_INLINE void shaded_span(r3_context *ctx, int y, int x_begin, int x_end,
         dr = START(ATTR_DIFFUSE_R); dg = START(ATTR_DIFFUSE_G); db = START(ATTR_DIFFUSE_B);
         su = START(ATTR_SLOPE_U); sv = START(ATTR_SLOPE_V);
 #undef START
+    }
+    /* The variants for one square size, without mip levels: raster_triangle picks them only for a texture of
+       2^square_bits a side and a normal map of the same size, or none, so these are the values above as constants -
+       the shifts take an immediate and the masks leave their registers. The demoscene patched them into the loop. */
+    if (square_bits) {
+        texture_width_bits = (uint32_t)square_bits;
+        texture_u_mask = texture_v_mask = (1u << square_bits) - 1;
+        normal_u_shift = normal_v_shift = 16;
+        normal_u_mask = normal_v_mask = (1u << square_bits) - 1;
+        normal_width_bits = (uint32_t)square_bits;
     }
     const uint32_t phase = ctx->blend_phase;
     const uint8_t *dither_row = dither[(y + (int)(phase >> 2)) & 3];
@@ -806,24 +816,29 @@ R3_FORCE_INLINE int row_extent(const edge_walk *e, int y, int width, int *x_begi
 }
 
 /* Every row of a triangle, in one call: the variant's constants and the span_constants stay put from row to row. */
-#define SHADED_SPAN_VARIANT(name, mipped, fogged, lightmapped)                                                     \
+#define SHADED_SPAN_VARIANT(name, mipped, fogged, lightmapped, square_bits)                                        \
     static void name(r3_context *ctx, const edge_walk *walk, const float *base, const float *dx, const float *dy, \
                      const raster_state *rs, const span_constants *k)                                            \
     {                                                                                                            \
         for (int y = walk->y_begin; y < walk->y_end; y++) {                                                      \
             int x_begin, x_end;                                                                                  \
             if (row_extent(walk, y, ctx->width, &x_begin, &x_end))                                               \
-                shaded_span(ctx, y, x_begin, x_end, base, dx, dy, rs, k, mipped, fogged, lightmapped);           \
+                shaded_span(ctx, y, x_begin, x_end, base, dx, dy, rs, k, mipped, fogged, lightmapped,            \
+                            square_bits);                                                                        \
         }                                                                                                        \
     }
-SHADED_SPAN_VARIANT(span_000, 0, 0, 0)
-SHADED_SPAN_VARIANT(span_001, 0, 0, 1)
-SHADED_SPAN_VARIANT(span_010, 0, 1, 0)
-SHADED_SPAN_VARIANT(span_011, 0, 1, 1)
-SHADED_SPAN_VARIANT(span_100, 1, 0, 0)
-SHADED_SPAN_VARIANT(span_101, 1, 0, 1)
-SHADED_SPAN_VARIANT(span_110, 1, 1, 0)
-SHADED_SPAN_VARIANT(span_111, 1, 1, 1)
+SHADED_SPAN_VARIANT(span_000, 0, 0, 0, 0)
+SHADED_SPAN_VARIANT(span_001, 0, 0, 1, 0)
+SHADED_SPAN_VARIANT(span_010, 0, 1, 0, 0)
+SHADED_SPAN_VARIANT(span_011, 0, 1, 1, 0)
+SHADED_SPAN_VARIANT(span_100, 1, 0, 0, 0)
+SHADED_SPAN_VARIANT(span_101, 1, 0, 1, 0)
+SHADED_SPAN_VARIANT(span_110, 1, 1, 0, 0)
+SHADED_SPAN_VARIANT(span_111, 1, 1, 1, 0)
+SHADED_SPAN_VARIANT(span_64_00, 0, 0, 0, 6)
+SHADED_SPAN_VARIANT(span_64_01, 0, 0, 1, 6)
+SHADED_SPAN_VARIANT(span_64_10, 0, 1, 0, 6)
+SHADED_SPAN_VARIANT(span_64_11, 0, 1, 1, 6)
 #undef SHADED_SPAN_VARIANT
 
 typedef void (*span_function)(r3_context *, const edge_walk *, const float *, const float *, const float *,
@@ -831,6 +846,17 @@ typedef void (*span_function)(r3_context *, const edge_walk *, const float *, co
 /* indexed by mipped * 4 + fogged * 2 + lightmapped */
 static const span_function span_variants[8] = { span_000, span_001, span_010, span_011,
                                                 span_100, span_101, span_110, span_111 };
+/* 64 x 64 textures without mip levels, and normal maps of that size: indexed by fogged * 2 + lightmapped */
+static const span_function span_variants_64[4] = { span_64_00, span_64_01, span_64_10, span_64_11 };
+
+static const span_function *pick_span(const raster_state *rs, int mipped)
+{
+    const r3_texture *t = rs->texture;
+    const r3_normal_map *n = rs->normal_map;
+    if (!mipped && t->width_bits == 6 && t->height_bits == 6 && (!n || (n->width_bits == 6 && n->height_bits == 6)))
+        return span_variants_64;
+    return span_variants + mipped * 4;
+}
 
 static void raster_triangle(r3_context *ctx, const screen_vertex *v0, const screen_vertex *v1, const screen_vertex *v2,
                             const raster_state *rs, int stencil_delta)
@@ -873,7 +899,7 @@ static void raster_triangle(r3_context *ctx, const screen_vertex *v0, const scre
     const int mipped = rs->texture_levels > 0 || rs->normal_levels > 0;
     span_constants k;
     span_setup(ctx, dx, dy, rs, &k);
-    span_variants[mipped * 4 + (rs->fogged != 0) * 2 + (rs->lightmap != &black_texture)](ctx, &walk, base, dx, dy, rs, &k);
+    pick_span(rs, mipped)[(rs->fogged != 0) * 2 + (rs->lightmap != &black_texture)](ctx, &walk, base, dx, dy, rs, &k);
 }
 
 /* twice the signed area on screen; negative faces the camera */
