@@ -108,7 +108,15 @@ static const uint8_t dither[4][4] = {
     { 8, 136, 40, 168 }, { 200, 72, 232, 104 }, { 56, 184, 24, 152 }, { 248, 120, 216, 88 }
 };
 
-static uint16_t blend_pixel(uint16_t source, uint16_t target, int a, r3_blend mode, int bias)
+#if defined(_MSC_VER)
+#define R3_FORCE_INLINE static __forceinline
+#elif defined(__GNUC__)
+#define R3_FORCE_INLINE static inline __attribute__((always_inline))
+#else
+#define R3_FORCE_INLINE static inline
+#endif
+
+R3_FORCE_INLINE uint16_t blend_pixel(uint16_t source, uint16_t target, int a, r3_blend mode, int bias)
 {
     int sr = source >> 11, sg = (source >> 5) & 63, sb = source & 31;
     int dr = target >> 11, dg = (target >> 5) & 63, db = target & 31;
@@ -445,14 +453,6 @@ static void stencil_span(r3_context *ctx, int y, int x_begin, int x_end,
         depth_value += (uint32_t)depth_step;
     }
 }
-
-#if defined(_MSC_VER)
-#define R3_FORCE_INLINE static __forceinline
-#elif defined(__GNUC__)
-#define R3_FORCE_INLINE static inline __attribute__((always_inline))
-#else
-#define R3_FORCE_INLINE static inline
-#endif
 
 /* Compiled eight times, with mipped, fogged and lightmapped constants: choosing a level per span makes the texture
    pointer and masks change inside the span loop, fog adds a step to every pixel, and a lightmap a lookup; draws
@@ -1231,6 +1231,78 @@ void r3_apply_shadows(r3_context *ctx)
     }
 }
 
+/* what the pixel loop of one sprite needs */
+typedef struct {
+    const uint16_t *texels;
+    const uint8_t *alpha;
+    uint32_t width_bits;
+    int texture_width, texture_height;
+    int32_t u_start, u_step;
+    float top, texels_y;
+    uint16_t z;
+    uint32_t phase;
+    int tint_r, tint_g, tint_b, fog;
+    uint32_t fog_target;
+    int opacity, alpha_cut;
+} sprite_pixels;
+
+/* Compiled once per blend mode, with and without an alpha channel, so the blend inlines and its tests leave the
+   loop. */
+R3_FORCE_INLINE void sprite_rows(r3_context *ctx, const sprite_pixels *p, int x_begin, int x_end, int y_begin, int y_end,
+                                 const r3_blend blend, const int has_alpha)
+{
+    const uint16_t *texels = p->texels;
+    const uint8_t *alpha = p->alpha;
+    const uint32_t width_bits = p->width_bits;
+    const int last_column = p->texture_width - 1, fog = p->fog, alpha_cut = p->alpha_cut, opacity = p->opacity;
+    const int tint_r = p->tint_r, tint_g = p->tint_g, tint_b = p->tint_b, phase = (int)p->phase;
+    const uint16_t z = p->z;
+    for (int y = y_begin; y < y_end; y++) {
+        int row = (int)(((float)y + 0.5f - p->top) * p->texels_y);
+        row = clamp_int(row, 0, p->texture_height - 1);
+        uint16_t *color = ctx->color + y * ctx->width + x_begin;
+        uint16_t *depth = ctx->depth + y * ctx->width + x_begin;
+        const uint8_t *dither_row = dither[(y + (int)(p->phase >> 2)) & 3];
+        const uint16_t *texel_row = texels + ((uint32_t)row << width_bits);
+        const uint8_t *alpha_row = has_alpha ? alpha + ((uint32_t)row << width_bits) : NULL;
+        int32_t u = p->u_start;
+        for (int x = x_begin; x < x_end; x++, u += p->u_step, color++, depth++) {
+            if (z <= *depth) continue;
+            int column = clamp_int(u >> 16, 0, last_column);
+            int coverage = has_alpha ? alpha_row[column] : 255;
+            if (has_alpha && coverage < alpha_cut) continue;
+            /* a blend with weight 0 adds (0 + threshold) >> 8 = 0 to every channel: the pixel stays as it is */
+            const int weight = has_alpha ? (unit_256(coverage) * opacity) >> 8 : opacity;
+            if (blend != R3_BLEND_OPAQUE && weight == 0) continue;
+            uint16_t texel = texel_row[column];
+            uint16_t tinted = (uint16_t)(((((texel >> 11) * tint_r) >> 8) << 11) |
+                                         (((((texel >> 5) & 63) * tint_g) >> 8) << 5) |
+                                         (((texel & 31) * tint_b) >> 8));
+            int threshold = dither_row[(x + phase) & 3];
+            if (fog) tinted = fog_pixel(tinted, fog, p->fog_target, threshold);
+            if (blend == R3_BLEND_OPAQUE) {
+                *depth = z;
+                *color = tinted;
+            } else {
+                *color = blend_pixel(tinted, *color, weight, blend, threshold);
+            }
+        }
+    }
+}
+
+typedef void (*sprite_rows_function)(r3_context *, const sprite_pixels *, int, int, int, int);
+#define SPRITE_ROWS_VARIANT(name, blend, has_alpha)                                                                 \
+    static void name(r3_context *ctx, const sprite_pixels *p, int x_begin, int x_end, int y_begin, int y_end)   \
+    {                                                                                                           \
+        sprite_rows(ctx, p, x_begin, x_end, y_begin, y_end, blend, has_alpha);                                  \
+    }
+SPRITE_ROWS_VARIANT(sprite_rows_opaque, R3_BLEND_OPAQUE, p->alpha != NULL)
+SPRITE_ROWS_VARIANT(sprite_rows_alpha, R3_BLEND_ALPHA, 0)
+SPRITE_ROWS_VARIANT(sprite_rows_alpha_alpha, R3_BLEND_ALPHA, 1)
+SPRITE_ROWS_VARIANT(sprite_rows_add, R3_BLEND_ADD, 0)
+SPRITE_ROWS_VARIANT(sprite_rows_add_alpha, R3_BLEND_ADD, 1)
+#undef SPRITE_ROWS_VARIANT
+
 void r3_draw_sprites(r3_context *ctx, const r3_sprite *sprites, int count, const r3_texture *texture, r3_blend blend,
                      uint8_t alpha_cut)
 {
@@ -1290,35 +1362,12 @@ void r3_draw_sprites(r3_context *ctx, const r3_sprite *sprites, int count, const
         int32_t u_start = (int32_t)(((float)x_begin + 0.5f - left) * texels_x * FIXED_ONE);
         int tint_r = unit_256(sprite->r), tint_g = unit_256(sprite->g), tint_b = unit_256(sprite->b);
         const int fog = fogged ? (int)(fog_amount(w, fog_scale, fog_offset) >> 16) : 0; /* the same all over */
-        int opacity = unit_256(sprite->a);
-
-        for (int y = y_begin; y < y_end; y++) {
-            int row = (int)(((float)y + 0.5f - top) * texels_y);
-            row = clamp_int(row, 0, texture_height - 1);
-            uint16_t *color = ctx->color + y * ctx->width + x_begin;
-            uint16_t *depth = ctx->depth + y * ctx->width + x_begin;
-            const uint8_t *dither_row = dither[(y + (int)(phase >> 2)) & 3];
-            int32_t u = u_start;
-            for (int x = x_begin; x < x_end; x++, u += u_step, color++, depth++) {
-                if (z <= *depth) continue;
-                int column = clamp_int(u >> 16, 0, texture_width - 1);
-                uint32_t index = (uint32_t)row << width_bits | (uint32_t)column;
-                int coverage = alpha ? alpha[index] : 255;
-                if (coverage < alpha_cut) continue;
-                uint16_t texel = texels[index];
-                uint16_t tinted = (uint16_t)(((((texel >> 11) * tint_r) >> 8) << 11) |
-                                             (((((texel >> 5) & 63) * tint_g) >> 8) << 5) |
-                                             (((texel & 31) * tint_b) >> 8));
-                if (fog) tinted = fog_pixel(tinted, fog, fog_target, dither_row[(x + (int)phase) & 3]);
-                if (blend == R3_BLEND_OPAQUE) {
-                    *depth = z;
-                    *color = tinted;
-                } else {
-                    *color = blend_pixel(tinted, *color, (unit_256(coverage) * opacity) >> 8, blend,
-                                         dither_row[(x + (int)phase) & 3]);
-                }
-            }
-        }
+        sprite_pixels px = { texels, alpha, width_bits, texture_width, texture_height, u_start, u_step, top, texels_y,
+                             z, phase, tint_r, tint_g, tint_b, fog, fog_target, unit_256(sprite->a), alpha_cut };
+        sprite_rows_function rows = blend == R3_BLEND_ADD ? (alpha ? sprite_rows_add_alpha : sprite_rows_add)
+                                  : blend == R3_BLEND_ALPHA ? (alpha ? sprite_rows_alpha_alpha : sprite_rows_alpha)
+                                  : sprite_rows_opaque;
+        rows(ctx, &px, x_begin, x_end, y_begin, y_end);
     }
 }
 
