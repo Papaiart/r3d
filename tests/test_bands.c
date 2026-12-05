@@ -48,6 +48,8 @@ static const uint16_t quad_indices[6] = { 0, 1, 2, 0, 2, 3 };
 static r3_particle particles[120];
 static r3_sprite particle_sprites[120];
 static r3_emitter smoke;
+static int smoke_lowres; /* draw_frame: the smoke through r3_emitter_draw_lowres */
+static uint16_t lowres_buffer[R3_LOWRES_SPRITE_BUFFER(W, H)];
 
 static void build(void)
 {
@@ -245,7 +247,9 @@ static void draw_frame(r3_clip_vertex *scratch, int begin, int end, int particle
     r3_draw_shadow_volume(&ctx, &items[CUBE_ITEM].mesh, &items[CUBE_ITEM].matrix, &ctx.lights[0], 30.0f);
     r3_apply_shadows(&ctx);
 
-    if (particles_prepared) r3_emitter_draw_prepared(&ctx, &smoke);
+    if (smoke_lowres && particles_prepared) r3_emitter_draw_prepared_lowres(&ctx, &smoke, lowres_buffer);
+    else if (smoke_lowres) r3_emitter_draw_lowres(&ctx, &smoke, lowres_buffer);
+    else if (particles_prepared) r3_emitter_draw_prepared(&ctx, &smoke);
     else r3_emitter_draw(&ctx, &smoke);
     r3_sprite glows[3] = { { { -2.0f, 0.5f, -6.0f }, 1.5f, 255, 180, 80, 200 },
                            { { 0.0f, 1.0f, -9.0f }, 2.5f, 120, 200, 255, 160 },
@@ -362,6 +366,45 @@ int main(int argc, char **argv)
 
     char path[512];
     snprintf(path, sizeof path, "%s/bands.bmp", out);
+    save_bmp_565(path, whole_color, W, H);
+
+    /* The smoke at half resolution: bands that begin and end on even rows give the bytes of one context, and a
+       band of any rows writes only its own. */
+    static uint16_t full_resolution[W * H];
+    memcpy(full_resolution, whole_color, sizeof full_resolution);
+    smoke_lowres = 1;
+    draw_frame(scratch_a, 0, H, 0, 0);
+    memcpy(whole_color, color, sizeof color);
+    memcpy(whole_depth, depth, sizeof depth);
+    int smoke_pixels = 0;
+    for (int i = 0; i < W * H; i++) smoke_pixels += whole_color[i] != full_resolution[i];
+    CHECK(smoke_pixels > 100, "the lowres smoke is in the frame (%d pixels differ from full resolution)", smoke_pixels);
+    static const int even_cuts[][6] = { { 0, 2, 8, 22, 40, H }, { 0, 30, 32, 34, 52, H } };
+    for (int prepared = 0; prepared < 2; prepared++)
+        for (int c = 0; c < 2; c++) {
+            memset(color, 0xAB, sizeof color);
+            memset(depth, 0xCD, sizeof depth);
+            memset(stencil, 0x5A, sizeof stencil);
+            prepare_particles();
+            if (prepared) prepare_meshes();
+            for (int b = 4; b >= 0; b--)
+                draw_frame(b & 1 ? scratch_a : scratch_b, even_cuts[c][b], even_cuts[c][b + 1], 1, prepared);
+            char what[96];
+            snprintf(what, sizeof what, "lowres smoke, %s, bands %d %d %d %d %d", prepared ? "prepared meshes" : "r3_draw_mesh",
+                     even_cuts[c][1], even_cuts[c][2], even_cuts[c][3], even_cuts[c][4], even_cuts[c][5]);
+            compare(what);
+        }
+    memset(color, 0xAB, sizeof color);
+    memset(depth, 0xCD, sizeof depth);
+    memset(stencil, 0x5A, sizeof stencil);
+    prepare_particles();
+    draw_frame(scratch_a, 21, 38, 1, 0);
+    int lowres_outside = 0;
+    for (int y = 0; y < H; y++)
+        for (int x = 0; x < W; x++)
+            if (y < 21 || y >= 38) lowres_outside += color[y * W + x] != 0xABAB || depth[y * W + x] != 0xCDCD;
+    CHECK(lowres_outside == 0, "lowres smoke: a band of rows 21..37 wrote %d pixels outside it", lowres_outside);
+    snprintf(path, sizeof path, "%s/bands_lowres.bmp", out);
     save_bmp_565(path, whole_color, W, H);
     printf("%d checks, %d failed\n", checks, failures);
     return failures ? 1 : 0;

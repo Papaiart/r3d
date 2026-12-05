@@ -385,7 +385,9 @@ static void render_from(scene *s, r3_context *ctx, int normal_maps, r3_vec3 eye,
 
     r3_emitter_draw(ctx, &s->fire);
     r3_emitter_draw(ctx, &s->sparks);
-    r3_emitter_draw(ctx, &s->smoke);
+    /* the smoke is soft and stacks up many layers: half resolution, a quarter of the pixels */
+    static uint16_t smoke_buffer[R3_LOWRES_SPRITE_BUFFER(WIDTH, HEIGHT)];
+    r3_emitter_draw_lowres(ctx, &s->smoke, smoke_buffer);
     for (int i = 0; i < world->mesh_count; i++) {
         r3_mesh mesh = world->meshes[i];
         if (mesh.blend == R3_BLEND_OPAQUE) continue;

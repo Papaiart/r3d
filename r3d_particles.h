@@ -68,6 +68,10 @@ void r3_emitter_draw(r3_context *ctx, r3_emitter *emitter);
    particles (ALPHA) and builds the sprites once per frame, draw_prepared only reads them. */
 void r3_emitter_prepare(const r3_context *ctx, r3_emitter *emitter);
 void r3_emitter_draw_prepared(r3_context *ctx, const r3_emitter *emitter);
+/* The same through r3_draw_sprites_lowres: smoke and dust at half resolution, for a quarter of the pixels. buffer
+   holds R3_LOWRES_SPRITE_BUFFER(width, height) uint16_t; with bands, one for each thread. */
+void r3_emitter_draw_lowres(r3_context *ctx, r3_emitter *emitter, uint16_t *buffer);
+void r3_emitter_draw_prepared_lowres(r3_context *ctx, const r3_emitter *emitter, uint16_t *buffer);
 
 /* Fills a soft round sprite texture: white texels, alpha falling off from the centre (texels and alpha hold
    1 << (2 * size_bits) entries). hardness 0 = smooth to the edge, 1 = a hard disc. */

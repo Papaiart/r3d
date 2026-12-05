@@ -241,6 +241,20 @@ void r3_fill_rect(r3_context *ctx, int x, int y, int width, int height, uint16_t
    colour. alpha_cut compares the texture's alpha, as for meshes. texture NULL draws solid squares. */
 void r3_draw_sprites(r3_context *ctx, const r3_sprite *sprites, int count, const r3_texture *texture, r3_blend blend,
                      uint8_t alpha_cut);
+/*
+ * r3_draw_sprites at half resolution, for big soft particles such as smoke, dust and steam: a quarter of the
+ * pixels to fill, where many layers of them stack up. The sprites are drawn into buffer, a pixel of it for each
+ * 2 x 2 of the screen, with more precision than the screen has; then each screen pixel lays its buffer pixel over
+ * what is there, dithered once. A screen pixel in front of every sprite drawn into its buffer pixel keeps its
+ * colour, so solid edges in front of the smoke stay sharp; the smoke itself is a little blockier, and it can leak
+ * a pixel past an edge behind which only some of its sprites are. ALPHA and ADD (OPAQUE draws as r3_draw_sprites
+ * does); fog, alpha_cut and blend_phase as there. Only the rectangle the sprites cover is set up and written back.
+ * buffer: R3_LOWRES_SPRITE_BUFFER(width, height) uint16_t, the caller's, one per thread drawing bands. Bands give
+ * the pixels of one context when every band_begin and band_end is even (or the height).
+ */
+#define R3_LOWRES_SPRITE_BUFFER(width, height) ((size_t)(((width) + 1) / 2) * (size_t)(((height) + 1) / 2) * 6)
+void r3_draw_sprites_lowres(r3_context *ctx, const r3_sprite *sprites, int count, const r3_texture *texture,
+                            r3_blend blend, uint8_t alpha_cut, uint16_t *buffer);
 
 /*
  * How 3D lines and wireframes are drawn: one pixel wide, in one colour, unlit, fogged like meshes, clipped to the

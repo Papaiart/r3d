@@ -256,6 +256,109 @@ static void test_sprite_extremes(void)
     CHECK(drawn == 20000, "extreme sprites drawn without a crash");
 }
 
+/* r3_draw_sprites_lowres: the same sprites at half resolution, then laid over the frame */
+static uint16_t lowres_buffer[R3_LOWRES_SPRITE_BUFFER(W, W)];
+
+static int channels_within(uint16_t a, uint16_t b, int steps)
+{
+    return abs(R(a) - R(b)) <= steps && abs(G(a) - G(b)) <= 2 * steps && abs(B(a) - B(b)) <= steps;
+}
+
+static void test_lowres_sprites(void)
+{
+    static uint16_t full[W * W];
+    const uint16_t background = r3_rgb565(40, 90, 160);
+    r3_sprite s = { { 0.0f, 0.0f, -2.0f }, 2.0f, 255, 120, 0, 128 }; /* pixels 16..47 */
+
+    /* a flat sprite: within a step of r3_draw_sprites, the same pixels covered, the rest untouched */
+    for (int blend = R3_BLEND_ALPHA; blend <= R3_BLEND_ADD; blend++) {
+        reset(background);
+        r3_draw_sprites(&ctx, &s, 1, NULL, (r3_blend)blend, 0);
+        memcpy(full, color, sizeof full);
+        uint32_t phase = ctx.blend_phase;
+        reset(background);
+        r3_draw_sprites_lowres(&ctx, &s, 1, NULL, (r3_blend)blend, 0, lowres_buffer);
+        int far_off = 0, outside = 0;
+        for (int y = 0; y < W; y++)
+            for (int x = 0; x < W; x++) {
+                int inside = x >= 16 && x < 48 && y >= 16 && y < 48;
+                if (inside) far_off += !channels_within(color[y * W + x], full[y * W + x], 1);
+                else outside += color[y * W + x] != background;
+            }
+        CHECK(far_off == 0, "%s lowres sprite: %d pixels more than a step from r3_draw_sprites",
+              blend == R3_BLEND_ALPHA ? "ALPHA" : "ADD", far_off);
+        CHECK(outside == 0, "lowres sprite: %d pixels outside it changed", outside);
+        CHECK(ctx.blend_phase == phase, "lowres sprite counts for the dither as r3_draw_sprites does");
+    }
+
+    /* faint layers stay grey: the buffer keeps more than 5 and 6 bits */
+    reset(0x0000);
+    r3_sprite grey = { { 0.0f, 0.0f, -2.0f }, 4.0f, 128, 128, 128, 20 };
+    r3_sprite layers[80];
+    for (int i = 0; i < 80; i++) layers[i] = grey;
+    r3_draw_sprites_lowres(&ctx, layers, 80, NULL, R3_BLEND_ALPHA, 0, lowres_buffer);
+    float r, g, b;
+    average_block(24, 24, &r, &g, &b);
+    CHECK(fabsf(2.0f * r - g) < 2.0f && fabsf(r - b) < 0.5f && g > 26.0f, "faint lowres layers stay grey (r %.2f g %.2f b %.2f)", r, g, b);
+
+    /* A wall in front, its edges on odd columns and rows so that they cut through 2 x 2 blocks: not a pixel of it
+       changes, and the smoke reaches the background right up to it. */
+    r3_texture green = { green_texels, 1, 1, NULL, 0 };
+    reset(background);
+    draw_quad(0.53f, -1.0f, &green, R3_BLEND_OPAQUE, 0, 0); /* pixels 15..48 */
+    memcpy(full, color, sizeof full);
+    r3_sprite smoke = { { 0.0f, 0.0f, -3.0f }, 20.0f, 255, 255, 255, 200 };
+    r3_draw_sprites_lowres(&ctx, &smoke, 1, NULL, R3_BLEND_ALPHA, 0, lowres_buffer);
+    int wall_changed = 0, background_kept = 0;
+    for (int y = 0; y < W; y++)
+        for (int x = 0; x < W; x++) {
+            int wall = x >= 15 && x <= 48 && y >= 15 && y <= 48;
+            if (wall) wall_changed += color[y * W + x] != full[y * W + x];
+            else background_kept += color[y * W + x] == background;
+        }
+    CHECK(full[15 * W + 15] != background && full[14 * W + 14] == background, "the wall spans pixels 15..48");
+    CHECK(wall_changed == 0, "smoke behind a wall: %d of its pixels changed", wall_changed);
+    CHECK(background_kept == 0, "smoke behind a wall: %d background pixels around it got none", background_kept);
+
+    /* opaque goes to r3_draw_sprites; nothing on screen changes nothing; extremes stay inside the buffers */
+    reset(background);
+    r3_sprite solid = { { 0.0f, 0.0f, -2.0f }, 2.0f, 255, 0, 0, 255 };
+    r3_draw_sprites(&ctx, &solid, 1, NULL, R3_BLEND_OPAQUE, 0);
+    memcpy(full, color, sizeof full);
+    reset(background);
+    r3_draw_sprites_lowres(&ctx, &solid, 1, NULL, R3_BLEND_OPAQUE, 0, lowres_buffer);
+    CHECK(memcmp(full, color, sizeof full) == 0, "an opaque lowres sprite is r3_draw_sprites");
+    reset(background);
+    r3_sprite away[2] = { { { 0.0f, 0.0f, 2.0f }, 2.0f, 255, 255, 255, 255 }, { { 50.0f, 0.0f, -2.0f }, 2.0f, 255, 255, 255, 255 } };
+    r3_draw_sprites_lowres(&ctx, away, 2, NULL, R3_BLEND_ALPHA, 0, lowres_buffer);
+    int changed = 0;
+    for (int i = 0; i < W * W; i++) changed += color[i] != background;
+    CHECK(changed == 0 && ctx.blend_phase == 0, "sprites off screen draw nothing (%d pixels)", changed);
+
+    static const float values[] = { 0.0f, 1e-7f, -1.0f, 2.0f, -2.0f, 31.9f, 1e4f, -1e30f, INFINITY, -INFINITY, NAN };
+    const int n = (int)(sizeof values / sizeof *values);
+    static uint16_t disc_texels[8 * 8];
+    static uint8_t disc_alpha[8 * 8];
+    r3_texture disc;
+    r3_particle_disc(&disc, disc_texels, disc_alpha, 3, 0.5f);
+    uint32_t state = 91;
+    r3_sprite many[16];
+    for (int i = 0; i < 2000; i++) {
+        for (int k = 0; k < 16; k++) {
+            float *fields[4] = { &many[k].position.x, &many[k].position.y, &many[k].position.z, &many[k].size };
+            for (int f = 0; f < 4; f++) {
+                state ^= state << 13; state ^= state >> 17; state ^= state << 5;
+                *fields[f] = values[state % (uint32_t)n];
+            }
+            many[k].r = many[k].g = many[k].b = 255;
+            many[k].a = (uint8_t)state;
+        }
+        r3_draw_sprites_lowres(&ctx, many, 16, (i & 1) ? &disc : NULL, (r3_blend)(1 + i % 2), (uint8_t)(i & 128),
+                               lowres_buffer);
+    }
+    CHECK(1, "extreme lowres sprites drawn without a crash");
+}
+
 static r3_emitter_desc base_desc(void)
 {
     r3_emitter_desc d;
@@ -604,6 +707,7 @@ int main(int argc, char **argv)
     test_no_hue_drift();
     test_sprites();
     test_sprite_extremes();
+    test_lowres_sprites();
     test_particles();
     test_loader_materials();
     test_scene(out);

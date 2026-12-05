@@ -1439,71 +1439,303 @@ SPRITE_ROWS_VARIANT(sprite_rows_add, R3_BLEND_ADD, 0)
 SPRITE_ROWS_VARIANT(sprite_rows_add_alpha, R3_BLEND_ADD, 1)
 #undef SPRITE_ROWS_VARIANT
 
+/* What a batch of sprites shares: the texture's levels and the fog. */
+typedef struct {
+    const r3_texture *texture;
+    int levels, fogged;
+    uint32_t fog_target;
+    float fog_scale, fog_offset;
+    uint32_t offsets[R3_MAX_MIP_LEVELS + 1];
+} sprite_batch;
+
+static void sprite_batch_setup(const r3_context *ctx, const r3_texture *texture, r3_blend blend, sprite_batch *b)
+{
+    b->texture = texture ? texture : &white_texture;
+    b->levels = usable_levels(b->texture->width_bits, b->texture->height_bits, b->texture->mip_levels);
+    b->fogged = 0;
+    b->fog_target = 0;
+    b->fog_scale = b->fog_offset = 0.0f;
+    fog_setup(ctx, blend, &b->fogged, &b->fog_target, &b->fog_scale, &b->fog_offset);
+    level_offsets(b->offsets, b->texture->width_bits, b->texture->height_bits, b->levels);
+}
+
+/* where a sprite lands on screen */
+typedef struct {
+    float left, right, top, bottom, half, w;
+    int x_begin, x_end, y_begin, y_end; /* the pixels whose centres it covers, in all rows, not only the band's */
+    uint16_t z;
+    uint32_t phase;
+} sprite_place;
+
+/* 1 for a sprite that draws: then place is filled in. Every sprite that covers a pixel centre advances
+   blend_phase, also one past the far plane, which returns 0 after it: so every band counts the same sprites, and
+   those after a far one dither as they would without the plane. */
+static int place_sprite(r3_context *ctx, const r3_sprite *sprite, r3_blend blend, sprite_place *place)
+{
+    if (blend != R3_BLEND_OPAQUE && sprite->a == 0) return 0;
+    r3_vec3 view = transform_point(&ctx->view, sprite->position);
+    float w = -view.z;
+    if (!(w >= ctx->near_plane)) return 0; /* behind the camera, or NaN */
+    float inv_w = 1.0f / w;
+    float center_x = ctx->half_width + view.x * ctx->projection_x * inv_w * ctx->half_width;
+    float center_y = ctx->half_height - view.y * ctx->projection_y * inv_w * ctx->half_height;
+    float half = 0.5f * sprite->size * ctx->projection_y * inv_w * ctx->half_height;
+    /* an infinite size or centre would turn the texture step into inf * 0 = NaN */
+    if (!(half > 0.0f) || !isfinite(half) || !isfinite(center_x) || !isfinite(center_y)) return 0;
+    float left = center_x - half, right = center_x + half, top = center_y - half, bottom = center_y + half;
+    if (!(right > 0.0f && bottom > 0.0f && left < (float)ctx->width && top < (float)ctx->height)) return 0;
+    /* clamp in float first: a huge sprite must not overflow the int conversion */
+    int x_begin = (int)ceilf((left < 0.0f ? 0.0f : left) - 0.5f);
+    int x_end = (int)ceilf((right > (float)ctx->width ? (float)ctx->width : right) - 0.5f);
+    int y_begin = (int)ceilf((top < 0.0f ? 0.0f : top) - 0.5f);
+    int y_end = (int)ceilf((bottom > (float)ctx->height ? (float)ctx->height : bottom) - 0.5f);
+    place->x_begin = clamp_int(x_begin, 0, ctx->width); place->x_end = clamp_int(x_end, 0, ctx->width);
+    place->y_begin = clamp_int(y_begin, 0, ctx->height); place->y_end = clamp_int(y_end, 0, ctx->height);
+    if (place->x_begin >= place->x_end || place->y_begin >= place->y_end) return 0;
+
+    place->z = (uint16_t)((uint32_t)(inv_w * ctx->depth_scale) >> DEPTH_SHIFT);
+    place->phase = ctx->blend_phase++;
+    if (w > ctx->far_plane) return 0;
+    place->left = left; place->right = right; place->top = top; place->bottom = bottom;
+    place->half = half; place->w = w;
+    return 1;
+}
+
+/* The pixel loop's inputs for a sprite whose square has this left edge, top and half size, its first pixel at
+   column x_begin - on screen, or in r3_draw_sprites_lowres's buffer, where all of them are halved. */
+static void sprite_setup(const sprite_batch *b, const r3_sprite *sprite, const sprite_place *place, float left,
+                         float top, float half, int x_begin, uint8_t alpha_cut, sprite_pixels *px)
+{
+    const r3_texture *t = b->texture;
+    /* one mip level for the whole sprite: it faces the camera, so texels per pixel are the same everywhere */
+    float base_texels_x = (float)(1 << t->width_bits) / (2.0f * half);
+    float base_texels_y = (float)(1 << t->height_bits) / (2.0f * half);
+    int level = b->levels ? clamp_int(mip_lod(base_texels_x > base_texels_y ? base_texels_x * base_texels_x
+                                                                            : base_texels_y * base_texels_y),
+                                      0, b->levels)
+                          : 0;
+    const uint32_t width_bits = (uint32_t)level_bits(t->width_bits, level);
+    const int texture_width = 1 << width_bits, texture_height = 1 << level_bits(t->height_bits, level);
+    float texels_x = (float)texture_width / (2.0f * half), texels_y = (float)texture_height / (2.0f * half);
+    if (texels_x > (float)texture_width) texels_x = (float)texture_width; /* smaller than a pixel */
+    if (texels_y > (float)texture_height) texels_y = (float)texture_height;
+    px->texels = t->texels + b->offsets[level];
+    px->alpha = t->alpha ? t->alpha + b->offsets[level] : NULL;
+    px->width_bits = width_bits;
+    px->texture_width = texture_width;
+    px->texture_height = texture_height;
+    px->u_start = (int32_t)(((float)x_begin + 0.5f - left) * texels_x * FIXED_ONE);
+    px->u_step = (int32_t)(texels_x * FIXED_ONE);
+    px->top = top;
+    px->texels_y = texels_y;
+    px->z = place->z;
+    px->phase = place->phase;
+    px->tint_r = unit_256(sprite->r);
+    px->tint_g = unit_256(sprite->g);
+    px->tint_b = unit_256(sprite->b);
+    px->fog = b->fogged ? (int)(fog_amount(place->w, b->fog_scale, b->fog_offset) >> 16) : 0; /* the same all over */
+    px->fog_target = b->fog_target;
+    px->opacity = unit_256(sprite->a);
+    px->alpha_cut = alpha_cut;
+}
+
 void r3_draw_sprites(r3_context *ctx, const r3_sprite *sprites, int count, const r3_texture *texture, r3_blend blend,
                      uint8_t alpha_cut)
 {
-    const r3_texture *t = texture ? texture : &white_texture;
-    const int levels = usable_levels(t->width_bits, t->height_bits, t->mip_levels);
-    int fogged = 0;
-    uint32_t fog_target = 0;
-    float fog_scale = 0.0f, fog_offset = 0.0f;
-    fog_setup(ctx, blend, &fogged, &fog_target, &fog_scale, &fog_offset);
-    uint32_t offsets[R3_MAX_MIP_LEVELS + 1];
-    level_offsets(offsets, t->width_bits, t->height_bits, levels);
+    sprite_batch b;
+    sprite_batch_setup(ctx, texture, blend, &b);
     for (int s = 0; s < count; s++) {
-        const r3_sprite *sprite = &sprites[s];
-        if (blend != R3_BLEND_OPAQUE && sprite->a == 0) continue;
-        r3_vec3 view = transform_point(&ctx->view, sprite->position);
-        float w = -view.z;
-        if (!(w >= ctx->near_plane)) continue; /* behind the camera, or NaN */
-        float inv_w = 1.0f / w;
-        float center_x = ctx->half_width + view.x * ctx->projection_x * inv_w * ctx->half_width;
-        float center_y = ctx->half_height - view.y * ctx->projection_y * inv_w * ctx->half_height;
-        float half = 0.5f * sprite->size * ctx->projection_y * inv_w * ctx->half_height;
-        /* an infinite size or centre would turn the texture step into inf * 0 = NaN */
-        if (!(half > 0.0f) || !isfinite(half) || !isfinite(center_x) || !isfinite(center_y)) continue;
-        float left = center_x - half, right = center_x + half, top = center_y - half, bottom = center_y + half;
-        if (!(right > 0.0f && bottom > 0.0f && left < (float)ctx->width && top < (float)ctx->height)) continue;
-        /* clamp in float first: a huge sprite must not overflow the int conversion */
-        int x_begin = (int)ceilf((left < 0.0f ? 0.0f : left) - 0.5f);
-        int x_end = (int)ceilf((right > (float)ctx->width ? (float)ctx->width : right) - 0.5f);
-        int y_begin = (int)ceilf((top < 0.0f ? 0.0f : top) - 0.5f);
-        int y_end = (int)ceilf((bottom > (float)ctx->height ? (float)ctx->height : bottom) - 0.5f);
-        x_begin = clamp_int(x_begin, 0, ctx->width); x_end = clamp_int(x_end, 0, ctx->width);
-        y_begin = clamp_int(y_begin, 0, ctx->height); y_end = clamp_int(y_end, 0, ctx->height);
-        if (x_begin >= x_end || y_begin >= y_end) continue;
-
-        uint16_t z = (uint16_t)((uint32_t)(inv_w * ctx->depth_scale) >> DEPTH_SHIFT);
-        const uint32_t phase = ctx->blend_phase++; /* before the band: every band must count the same sprites */
-        /* past the far plane only after the count, so that the sprites after it dither as they would without it */
-        if (w > ctx->far_plane) continue;
-        if (y_begin < ctx->band_begin) y_begin = ctx->band_begin;
-        if (y_end > ctx->band_end) y_end = ctx->band_end;
+        sprite_place place;
+        if (!place_sprite(ctx, &sprites[s], blend, &place)) continue;
+        int y_begin = place.y_begin > ctx->band_begin ? place.y_begin : ctx->band_begin;
+        int y_end = place.y_end < ctx->band_end ? place.y_end : ctx->band_end;
         if (y_begin >= y_end) continue;
-        /* one mip level for the whole sprite: it faces the camera, so texels per pixel are the same everywhere */
-        float base_texels_x = (float)(1 << t->width_bits) / (2.0f * half);
-        float base_texels_y = (float)(1 << t->height_bits) / (2.0f * half);
-        int level = levels ? clamp_int(mip_lod(base_texels_x > base_texels_y ? base_texels_x * base_texels_x
-                                                                              : base_texels_y * base_texels_y),
-                                       0, levels)
-                           : 0;
-        const uint32_t width_bits = (uint32_t)level_bits(t->width_bits, level);
-        const int texture_width = 1 << width_bits, texture_height = 1 << level_bits(t->height_bits, level);
-        const uint16_t *texels = t->texels + offsets[level];
-        const uint8_t *alpha = t->alpha ? t->alpha + offsets[level] : NULL;
-        float texels_x = (float)texture_width / (2.0f * half), texels_y = (float)texture_height / (2.0f * half);
-        if (texels_x > (float)texture_width) texels_x = (float)texture_width; /* smaller than a pixel */
-        if (texels_y > (float)texture_height) texels_y = (float)texture_height;
-        int32_t u_step = (int32_t)(texels_x * FIXED_ONE);
-        int32_t u_start = (int32_t)(((float)x_begin + 0.5f - left) * texels_x * FIXED_ONE);
-        int tint_r = unit_256(sprite->r), tint_g = unit_256(sprite->g), tint_b = unit_256(sprite->b);
-        const int fog = fogged ? (int)(fog_amount(w, fog_scale, fog_offset) >> 16) : 0; /* the same all over */
-        sprite_pixels px = { texels, alpha, width_bits, texture_width, texture_height, u_start, u_step, top, texels_y,
-                             z, phase, tint_r, tint_g, tint_b, fog, fog_target, unit_256(sprite->a), alpha_cut };
-        sprite_rows_function rows = blend == R3_BLEND_ADD ? (alpha ? sprite_rows_add_alpha : sprite_rows_add)
-                                  : blend == R3_BLEND_ALPHA ? (alpha ? sprite_rows_alpha_alpha : sprite_rows_alpha)
+        sprite_pixels px;
+        sprite_setup(&b, &sprites[s], &place, place.left, place.top, place.half, place.x_begin, alpha_cut, &px);
+        sprite_rows_function rows = blend == R3_BLEND_ADD ? (px.alpha ? sprite_rows_add_alpha : sprite_rows_add)
+                                  : blend == R3_BLEND_ALPHA ? (px.alpha ? sprite_rows_alpha_alpha : sprite_rows_alpha)
                                   : sprite_rows_opaque;
-        rows(ctx, &px, x_begin, x_end, y_begin, y_end);
+        rows(ctx, &px, place.x_begin, place.x_end, y_begin, y_end);
+    }
+}
+
+/* one pixel of r3_draw_sprites_lowres's buffer: R3_LOWRES_SPRITE_BUFFER counts 6 uint16_t for it */
+typedef struct {
+    uint16_t r, g, b; /* the colour of the sprites so far, already weighted: 5-6-5 units times 2048, 1024, 2048 */
+    uint16_t t;       /* how much of what is behind them still shows: 32768 = all of it */
+    uint16_t depth;   /* the farthest of the 2 x 2 pixels it stands for */
+    uint16_t z;       /* the nearest sprite drawn into it; 0 = none */
+} lowres_pixel;
+
+/* the half-resolution pixels a sprite covers, within the half-resolution rows low_begin .. low_end - 1 */
+static int lowres_extent(const sprite_place *place, int low_width, int low_height, int low_begin, int low_end,
+                         int *x_begin, int *x_end, int *y_begin, int *y_end)
+{
+    float left = place->left * 0.5f, right = place->right * 0.5f;
+    float top = place->top * 0.5f, bottom = place->bottom * 0.5f;
+    float width = (float)low_width, height = (float)low_height;
+    *x_begin = clamp_int((int)ceilf((left < 0.0f ? 0.0f : left) - 0.5f), 0, low_width);
+    *x_end = clamp_int((int)ceilf((right > width ? width : right) - 0.5f), 0, low_width);
+    *y_begin = clamp_int((int)ceilf((top < 0.0f ? 0.0f : top) - 0.5f), low_begin, low_end);
+    *y_end = clamp_int((int)ceilf((bottom > height ? height : bottom) - 0.5f), low_begin, low_end);
+    return *x_begin < *x_end && *y_begin < *y_end;
+}
+
+/* sprite_rows into the half-resolution buffer: no dither, the sums kept to 16 bits a channel */
+R3_FORCE_INLINE void lowres_rows(lowres_pixel *buffer, int low_width, const sprite_pixels *p, int x_begin, int x_end,
+                                 int y_begin, int y_end, const r3_blend blend, const int has_alpha)
+{
+    const uint16_t *texels = p->texels;
+    const uint8_t *alpha = p->alpha;
+    const uint32_t width_bits = p->width_bits;
+    const int last_column = p->texture_width - 1, fog = p->fog, alpha_cut = p->alpha_cut, opacity = p->opacity;
+    const int tint_r = p->tint_r, tint_g = p->tint_g, tint_b = p->tint_b;
+    const uint16_t z = p->z;
+    for (int y = y_begin; y < y_end; y++) {
+        int row = (int)(((float)y + 0.5f - p->top) * p->texels_y);
+        row = clamp_int(row, 0, p->texture_height - 1);
+        const uint16_t *texel_row = texels + ((uint32_t)row << width_bits);
+        const uint8_t *alpha_row = has_alpha ? alpha + ((uint32_t)row << width_bits) : NULL;
+        lowres_pixel *pixel = buffer + y * low_width + x_begin;
+        int32_t u = p->u_start;
+        for (int x = x_begin; x < x_end; x++, u += p->u_step, pixel++) {
+            if (z <= pixel->depth) continue;
+            int column = clamp_int(u >> 16, 0, last_column);
+            int coverage = has_alpha ? alpha_row[column] : 255;
+            if (has_alpha && coverage < alpha_cut) continue;
+            const int weight = has_alpha ? (unit_256(coverage) * opacity) >> 8 : opacity;
+            if (weight == 0) continue;
+            uint16_t texel = texel_row[column];
+            uint16_t tinted = (uint16_t)(((((texel >> 11) * tint_r) >> 8) << 11) |
+                                         (((((texel >> 5) & 63) * tint_g) >> 8) << 5) |
+                                         (((texel & 31) * tint_b) >> 8));
+            if (fog) tinted = fog_pixel(tinted, fog, p->fog_target, 128);
+            const uint32_t sr = (uint32_t)(tinted >> 11) << 11, sg = (uint32_t)((tinted >> 5) & 63) << 10;
+            const uint32_t sb = (uint32_t)(tinted & 31) << 11, give = (uint32_t)weight;
+            if (blend == R3_BLEND_ALPHA) {
+                const uint32_t keep = (uint32_t)(256 - weight);
+                pixel->r = (uint16_t)((sr * give + pixel->r * keep + 128) >> 8);
+                pixel->g = (uint16_t)((sg * give + pixel->g * keep + 128) >> 8);
+                pixel->b = (uint16_t)((sb * give + pixel->b * keep + 128) >> 8);
+                pixel->t = (uint16_t)((pixel->t * keep + 128) >> 8);
+            } else {
+                uint32_t r = pixel->r + ((sr * give + 128) >> 8);
+                uint32_t g = pixel->g + ((sg * give + 128) >> 8);
+                uint32_t b = pixel->b + ((sb * give + 128) >> 8);
+                pixel->r = (uint16_t)(r > 65535 ? 65535 : r);
+                pixel->g = (uint16_t)(g > 65535 ? 65535 : g);
+                pixel->b = (uint16_t)(b > 65535 ? 65535 : b);
+            }
+            if (z > pixel->z) pixel->z = z;
+        }
+    }
+}
+
+typedef void (*lowres_rows_function)(lowres_pixel *, int, const sprite_pixels *, int, int, int, int);
+#define LOWRES_ROWS_VARIANT(name, blend, has_alpha)                                                                 \
+    static void name(lowres_pixel *buffer, int low_width, const sprite_pixels *p, int x_begin, int x_end,       \
+                     int y_begin, int y_end)                                                                    \
+    {                                                                                                           \
+        lowres_rows(buffer, low_width, p, x_begin, x_end, y_begin, y_end, blend, has_alpha);                    \
+    }
+LOWRES_ROWS_VARIANT(lowres_rows_alpha, R3_BLEND_ALPHA, 0)
+LOWRES_ROWS_VARIANT(lowres_rows_alpha_alpha, R3_BLEND_ALPHA, 1)
+LOWRES_ROWS_VARIANT(lowres_rows_add, R3_BLEND_ADD, 0)
+LOWRES_ROWS_VARIANT(lowres_rows_add_alpha, R3_BLEND_ADD, 1)
+#undef LOWRES_ROWS_VARIANT
+
+void r3_draw_sprites_lowres(r3_context *ctx, const r3_sprite *sprites, int count, const r3_texture *texture,
+                            r3_blend blend, uint8_t alpha_cut, uint16_t *buffer)
+{
+    if (blend == R3_BLEND_OPAQUE) {
+        r3_draw_sprites(ctx, sprites, count, texture, blend, alpha_cut);
+        return;
+    }
+    sprite_batch batch;
+    sprite_batch_setup(ctx, texture, blend, &batch);
+    lowres_pixel *low = (lowres_pixel *)(void *)buffer;
+    const int low_width = (ctx->width + 1) / 2, low_height = (ctx->height + 1) / 2;
+    /* the band's rows at half resolution; with an even band_begin and band_end (or band_end = height) these are
+       the band's own, and every band draws what one context alone would */
+    const int low_begin = ctx->band_begin / 2, low_end = (ctx->band_end + 1) / 2;
+    const uint32_t first_phase = ctx->blend_phase;
+
+    /* first the rectangle all of them cover, which is all of the buffer that is set up and laid over the frame */
+    int rx0 = low_width, rx1 = 0, ry0 = low_end, ry1 = low_begin;
+    for (int s = 0; s < count; s++) {
+        sprite_place place;
+        int x_begin, x_end, y_begin, y_end;
+        if (!place_sprite(ctx, &sprites[s], blend, &place) ||
+            !lowres_extent(&place, low_width, low_height, low_begin, low_end, &x_begin, &x_end, &y_begin, &y_end))
+            continue;
+        if (x_begin < rx0) rx0 = x_begin;
+        if (x_end > rx1) rx1 = x_end;
+        if (y_begin < ry0) ry0 = y_begin;
+        if (y_end > ry1) ry1 = y_end;
+    }
+    if (rx0 >= rx1 || ry0 >= ry1) return; /* blend_phase has counted the sprites already */
+    const uint32_t last_phase = ctx->blend_phase;
+
+    /* nothing drawn yet, all of the background showing; the depth of each the farthest of its 2 x 2 pixels, so
+       that a sprite reaches every half-resolution pixel where it shows in any of them */
+    for (int y = ry0; y < ry1; y++) {
+        int y0 = 2 * y, y1 = 2 * y + 1;
+        if (y0 < ctx->band_begin) y0 = y1;
+        if (y1 >= ctx->band_end) y1 = y0;
+        const uint16_t *d0 = ctx->depth + y0 * ctx->width, *d1 = ctx->depth + y1 * ctx->width;
+        lowres_pixel *pixel = low + y * low_width;
+        for (int x = rx0; x < rx1; x++) {
+            int x0 = 2 * x, x1 = 2 * x + 1 < ctx->width ? 2 * x + 1 : 2 * x;
+            uint16_t d = d0[x0];
+            if (d0[x1] < d) d = d0[x1];
+            if (d1[x0] < d) d = d1[x0];
+            if (d1[x1] < d) d = d1[x1];
+            pixel[x].r = pixel[x].g = pixel[x].b = 0;
+            pixel[x].t = 32768;
+            pixel[x].depth = d;
+            pixel[x].z = 0;
+        }
+    }
+
+    ctx->blend_phase = first_phase;
+    for (int s = 0; s < count; s++) {
+        sprite_place place;
+        int x_begin, x_end, y_begin, y_end;
+        if (!place_sprite(ctx, &sprites[s], blend, &place) ||
+            !lowres_extent(&place, low_width, low_height, low_begin, low_end, &x_begin, &x_end, &y_begin, &y_end))
+            continue;
+        sprite_pixels px;
+        sprite_setup(&batch, &sprites[s], &place, place.left * 0.5f, place.top * 0.5f, place.half * 0.5f, x_begin,
+                     alpha_cut, &px);
+        lowres_rows_function rows = blend == R3_BLEND_ADD ? (px.alpha ? lowres_rows_add_alpha : lowres_rows_add)
+                                                          : (px.alpha ? lowres_rows_alpha_alpha : lowres_rows_alpha);
+        rows(low, low_width, &px, x_begin, x_end, y_begin, y_end);
+    }
+    ctx->blend_phase = last_phase;
+
+    /* Back to full resolution: each pixel lays its half-resolution pixel over what is there, dithered once.
+       A pixel in front of every sprite drawn there keeps its colour: the near side of an edge through the 2 x 2. */
+    const int y_from = 2 * ry0 > ctx->band_begin ? 2 * ry0 : ctx->band_begin;
+    const int y_to = 2 * ry1 < ctx->band_end ? 2 * ry1 : ctx->band_end;
+    const int x_from = 2 * rx0, x_to = 2 * rx1 < ctx->width ? 2 * rx1 : ctx->width;
+    for (int y = y_from; y < y_to; y++) {
+        const uint8_t *dither_row = dither[(y + (int)(first_phase >> 2)) & 3];
+        const lowres_pixel *row = low + (y >> 1) * low_width;
+        uint16_t *color = ctx->color + y * ctx->width;
+        const uint16_t *depth = ctx->depth + y * ctx->width;
+        for (int x = x_from; x < x_to; x++) {
+            const lowres_pixel *pixel = &row[x >> 1];
+            if (depth[x] >= pixel->z) continue; /* also where no sprite was drawn: z = 0 */
+            const uint32_t behind = color[x], t = pixel->t, threshold = dither_row[(x + (int)first_phase) & 3];
+            uint32_t r = pixel->r + ((((behind >> 11) << 11) * t) >> 15);
+            uint32_t g = pixel->g + (((((behind >> 5) & 63) << 10) * t) >> 15);
+            uint32_t b = pixel->b + ((((behind & 31) << 11) * t) >> 15);
+            /* the threshold, 8 .. 248, as a fraction of one step of the 5 and 6 bit channels */
+            r = (r + (threshold << 3)) >> 11;
+            g = (g + (threshold << 2)) >> 10;
+            b = (b + (threshold << 3)) >> 11;
+            color[x] = (uint16_t)((r > 31 ? 31 : r) << 11 | (g > 63 ? 63 : g) << 5 | (b > 31 ? 31 : b));
+        }
     }
 }
 

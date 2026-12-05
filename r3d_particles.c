@@ -157,6 +157,19 @@ void r3_emitter_draw(r3_context *ctx, r3_emitter *emitter)
     r3_emitter_draw_prepared(ctx, emitter);
 }
 
+void r3_emitter_draw_prepared_lowres(r3_context *ctx, const r3_emitter *emitter, uint16_t *buffer)
+{
+    const r3_emitter_desc *d = &emitter->desc;
+    if (emitter->count)
+        r3_draw_sprites_lowres(ctx, emitter->sprites, emitter->count, d->texture, d->blend, d->alpha_cut, buffer);
+}
+
+void r3_emitter_draw_lowres(r3_context *ctx, r3_emitter *emitter, uint16_t *buffer)
+{
+    r3_emitter_prepare(ctx, emitter);
+    r3_emitter_draw_prepared_lowres(ctx, emitter, buffer);
+}
+
 void r3_particle_disc(r3_texture *texture, uint16_t *texels, uint8_t *alpha, int size_bits, float hardness)
 {
     int size = 1 << size_bits;
