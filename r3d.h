@@ -55,6 +55,12 @@ typedef enum {
     R3_BLEND_ADD     /* pixel + colour * a, saturating: fire, sparks, glows */
 } r3_blend;
 
+/* A vertex's light, as r3_mesh_bake_lighting works it out (see r3_mesh.lighting). */
+typedef struct {
+    float r, g, b;
+    float diffuse_r, diffuse_g, diffuse_b, slope_u, slope_v; /* normal-mapped meshes only */
+} r3_vertex_light;
+
 typedef struct {
     const r3_vertex *vertices;
     const uint16_t *indices;
@@ -77,6 +83,11 @@ typedef struct {
        means no bounds: every vertex is transformed, as before. */
     r3_vec3 bounds_center;
     float bounds_radius;
+    /* Light baked by r3_mesh_bake_lighting, one per vertex: drawing reads it instead of lighting the vertices
+       again, the same pixels for less work, while the ambient light, the lights, the model matrix and the normal
+       map (on or off) stay what they were at the bake. Bake again when one of them changes, or set NULL to light
+       every frame, as meshes written before this field existed do. Static scenery under static lights. */
+    const r3_vertex_light *lighting;
 } r3_mesh;
 
 /* A camera-facing square, drawn by r3_draw_sprites: particles, glows, distant foliage. */
@@ -215,6 +226,10 @@ void r3_draw_mesh(r3_context *ctx, const r3_mesh *mesh, const r3_mat4 *model);
  * the draw would; meshes can be prepared on different threads. The pixels are those of r3_draw_mesh.
  */
 void r3_prepare_mesh(const r3_context *ctx, const r3_mesh *mesh, const r3_mat4 *model, r3_clip_vertex *vertices);
+/* Lights every vertex of the mesh, placed by model, under the context's ambient light and lights, into lighting
+   (mesh->vertex_count of them, the caller's), exactly as r3_draw_mesh would: set mesh->lighting to it. The camera
+   does not matter. mesh->lighting itself is ignored here, so baking again is always fresh. */
+void r3_mesh_bake_lighting(const r3_context *ctx, const r3_mesh *mesh, const r3_mat4 *model, r3_vertex_light *lighting);
 void r3_draw_prepared_mesh(r3_context *ctx, const r3_mesh *mesh, const r3_clip_vertex *vertices);
 void r3_draw_shadow_volume(r3_context *ctx, const r3_mesh *mesh, const r3_mat4 *model, const r3_light *light, float extrusion);
 void r3_apply_shadows(r3_context *ctx);

@@ -374,6 +374,7 @@ int r3i_finish(r3i_builder *b, r3_model *model, const char **strings)
         mesh->transparency = b->materials[source->material].look.transparency;
         mesh->normal_map = b->materials[source->material].normal_map;
         mesh->tangents = NULL;
+        mesh->lighting = NULL;
         if (mesh->normal_map) {
             float *own = tangents + source->first_vertex * 4;
             r3_mesh_build_tangents(mesh, own);

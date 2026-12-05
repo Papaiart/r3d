@@ -172,6 +172,8 @@ typedef struct {
     r3_emitter fire, smoke, sparks;
     r3_clip_vertex *scratch;
     int scratch_capacity;
+    r3_vertex_light *baked; /* the static meshes' light under the scene's own lights: see bake_lighting */
+    r3_vertex_light crate_light[24];
 } scene;
 
 static r3_particle fire_p[500], smoke_p[300], spark_p[300];
@@ -185,6 +187,8 @@ static float value_float(const r3_map_entity *e, const char *key, float fallback
     const char *v = r3_map_value(e, key);
     return v ? (float)atof(v) : fallback;
 }
+
+static void bake_lighting(scene *s);
 
 static int load_scene(scene *s, const char *root)
 {
@@ -292,6 +296,7 @@ static int load_scene(scene *s, const char *root)
     d.alpha_start = 1.0f; d.alpha_end = 0.4f;
     d.blend = R3_BLEND_ADD;
     r3_emitter_init(&s->sparks, &d, spark_p, spark_s, 300, 23);
+    bake_lighting(s);
     return 1;
 }
 
@@ -305,12 +310,9 @@ static void simulate(scene *s, float seconds)
     }
 }
 
-/* opaque scene, shadows, then everything see-through: the order the README describes */
-static void render_from(scene *s, r3_context *ctx, int normal_maps, r3_vec3 eye, r3_vec3 target, const r3_light *extra)
+/* the scene's lights: a dim moonlight from above, the map's lights, and an extra one if given */
+static void set_lights(const scene *s, r3_context *ctx, const r3_light *extra)
 {
-    r3_init(ctx, WIDTH, HEIGHT, color, depth, stencil, s->scratch, s->scratch_capacity);
-    r3_mat4 view = r3_mat4_look_at(eye, target, r3_vec3_make(0, 1, 0));
-    r3_set_camera(ctx, &view, 1.05f, 0.05f);
     ctx->ambient = r3_vec3_make(0.13f, 0.13f, 0.17f);
     ctx->lights[0].type = R3_LIGHT_DIRECTIONAL;
     ctx->lights[0].direction = r3_vec3_normalize(r3_vec3_make(0.4f, -1.0f, -0.5f));
@@ -318,7 +320,46 @@ static void render_from(scene *s, r3_context *ctx, int normal_maps, r3_vec3 eye,
     ctx->light_count = 1;
     for (int i = 0; i < s->light_count; i++) ctx->lights[ctx->light_count++] = s->lights[i];
     if (extra) ctx->lights[ctx->light_count++] = *extra;
+}
+
+/* Nothing in the scene moves but the particles, and the lights stay put: the level, the model and the crate are
+   lit once here, and every frame after reads that instead of lighting the vertices again. */
+static void bake_lighting(scene *s)
+{
+    r3_context ctx;
+    r3_init(&ctx, WIDTH, HEIGHT, color, depth, stencil, s->scratch, s->scratch_capacity);
+    set_lights(s, &ctx, NULL);
+    r3_mat4 identity = r3_mat4_identity();
+    int total = 0;
+    for (int i = 0; i < s->map.model.mesh_count; i++) total += s->map.model.meshes[i].vertex_count;
+    for (int i = 0; i < s->suzanne.mesh_count; i++) total += s->suzanne.meshes[i].vertex_count;
+    s->baked = (r3_vertex_light *)malloc((size_t)total * sizeof *s->baked);
+    r3_vertex_light *next = s->baked;
+    for (int i = 0; i < s->map.model.mesh_count; i++) {
+        r3_mesh *mesh = &s->map.model.meshes[i];
+        r3_mesh_bake_lighting(&ctx, mesh, &identity, next);
+        mesh->lighting = next;
+        next += mesh->vertex_count;
+    }
+    for (int i = 0; i < s->suzanne.mesh_count; i++) {
+        r3_mesh *mesh = &s->suzanne.meshes[i];
+        r3_mesh_bake_lighting(&ctx, mesh, &s->suzanne_matrix, next);
+        mesh->lighting = next;
+        next += mesh->vertex_count;
+    }
+    r3_mesh_bake_lighting(&ctx, &crate, &s->crate_matrix, s->crate_light);
+}
+
+/* opaque scene, shadows, then everything see-through: the order the README describes */
+static void render_from(scene *s, r3_context *ctx, int normal_maps, r3_vec3 eye, r3_vec3 target, const r3_light *extra)
+{
+    r3_init(ctx, WIDTH, HEIGHT, color, depth, stencil, s->scratch, s->scratch_capacity);
+    r3_mat4 view = r3_mat4_look_at(eye, target, r3_vec3_make(0, 1, 0));
+    r3_set_camera(ctx, &view, 1.05f, 0.05f);
+    set_lights(s, ctx, extra);
     r3_clear(ctx, r3_rgb565(10, 12, 20));
+    /* the baked light holds for the scene's own lights with normal maps on; any other look lights as it draws */
+    const int baked = normal_maps && !extra;
 
     r3_mat4 identity = r3_mat4_identity();
     const r3_model *world = &s->map.model;
@@ -326,11 +367,17 @@ static void render_from(scene *s, r3_context *ctx, int normal_maps, r3_vec3 eye,
         r3_mesh mesh = world->meshes[i];
         if (mesh.blend != R3_BLEND_OPAQUE) continue;
         if (!normal_maps) mesh.normal_map = NULL;
+        if (!baked) mesh.lighting = NULL;
         r3_draw_mesh(ctx, &mesh, &identity);
     }
-    for (int i = 0; i < s->suzanne.mesh_count; i++) r3_draw_mesh(ctx, &s->suzanne.meshes[i], &s->suzanne_matrix);
+    for (int i = 0; i < s->suzanne.mesh_count; i++) {
+        r3_mesh mesh = s->suzanne.meshes[i];
+        if (!baked) mesh.lighting = NULL;
+        r3_draw_mesh(ctx, &mesh, &s->suzanne_matrix);
+    }
     r3_mesh box = crate;
     if (!normal_maps) box.normal_map = NULL;
+    if (baked) box.lighting = s->crate_light;
     r3_draw_mesh(ctx, &box, &s->crate_matrix);
 
     r3_draw_shadow_volume(ctx, &crate, &s->crate_matrix, &ctx->lights[1], 40.0f); /* the fire's light */
@@ -339,8 +386,12 @@ static void render_from(scene *s, r3_context *ctx, int normal_maps, r3_vec3 eye,
     r3_emitter_draw(ctx, &s->fire);
     r3_emitter_draw(ctx, &s->sparks);
     r3_emitter_draw(ctx, &s->smoke);
-    for (int i = 0; i < world->mesh_count; i++)
-        if (world->meshes[i].blend != R3_BLEND_OPAQUE) r3_draw_mesh(ctx, &world->meshes[i], &identity);
+    for (int i = 0; i < world->mesh_count; i++) {
+        r3_mesh mesh = world->meshes[i];
+        if (mesh.blend == R3_BLEND_OPAQUE) continue;
+        if (!baked) mesh.lighting = NULL;
+        r3_draw_mesh(ctx, &mesh, &identity);
+    }
 }
 
 static void render(scene *s, r3_context *ctx, int normal_maps) { render_from(s, ctx, normal_maps, s->eye, s->target, NULL); }

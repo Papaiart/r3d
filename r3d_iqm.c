@@ -435,6 +435,7 @@ int r3_skin_instance_init(r3_skin_instance *instance, const r3_skin *skin)
     for (int i = 0; i < skin->model.mesh_count; i++) {
         instance->meshes[i] = skin->model.meshes[i];
         instance->meshes[i].vertices = instance->vertices + (skin->model.meshes[i].vertices - bind);
+        instance->meshes[i].lighting = NULL; /* its vertices move: baked light would not follow them */
         if (skin->model.meshes[i].tangents)
             instance->meshes[i].tangents = instance->tangents + (skin->model.meshes[i].vertices - bind) * 4;
     }

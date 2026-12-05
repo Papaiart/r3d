@@ -1030,14 +1030,13 @@ static void light_vertex_bumped(const r3_context *ctx, r3_vec3 position, r3_vec3
     }
 }
 
-/* the light at vertex i of the mesh, into its scratch entry */
-static void light_mesh_vertex(const r3_context *ctx, const r3_mesh *mesh, const r3_mat4 *model, int normal_mapped, int i,
-                              r3_clip_vertex *target)
+/* the light at vertex i of the mesh, worked out, into target */
+static void compute_vertex_light(const r3_context *ctx, const r3_mesh *mesh, const r3_mat4 *model, int normal_mapped,
+                                 int i, r3_clip_vertex *target)
 {
     const r3_vertex *source = &mesh->vertices[i];
     r3_vec3 world = transform_point(model, source->position);
     r3_vec3 normal = r3_vec3_normalize(transform_direction(model, source->normal));
-    target->lit = 1;
     if (!normal_mapped) {
         light_vertex(ctx, world, normal, target);
         return;
@@ -1052,6 +1051,45 @@ static void light_mesh_vertex(const r3_context *ctx, const r3_mesh *mesh, const 
     bitangent = sub(bitangent, scale(normal, dot(normal, bitangent)));
     bitangent = r3_vec3_normalize(sub(bitangent, scale(tangent, dot(tangent, bitangent))));
     light_vertex_bumped(ctx, world, normal, tangent, bitangent, target);
+}
+
+/* the light at vertex i of the mesh, into its scratch entry: baked (r3_mesh.lighting) or worked out now */
+static void light_mesh_vertex(const r3_context *ctx, const r3_mesh *mesh, const r3_mat4 *model, int normal_mapped, int i,
+                              r3_clip_vertex *target)
+{
+    target->lit = 1;
+    if (mesh->lighting) {
+        const r3_vertex_light *baked = &mesh->lighting[i];
+        target->r = baked->r;
+        target->g = baked->g;
+        target->b = baked->b;
+        target->diffuse_r = baked->diffuse_r;
+        target->diffuse_g = baked->diffuse_g;
+        target->diffuse_b = baked->diffuse_b;
+        target->slope_u = baked->slope_u;
+        target->slope_v = baked->slope_v;
+        return;
+    }
+    compute_vertex_light(ctx, mesh, model, normal_mapped, i, target);
+}
+
+void r3_mesh_bake_lighting(const r3_context *ctx, const r3_mesh *mesh, const r3_mat4 *model, r3_vertex_light *lighting)
+{
+    const int normal_mapped = mesh->normal_map && mesh->tangents;
+    for (int i = 0; i < mesh->vertex_count; i++) {
+        r3_clip_vertex v;
+        memset(&v, 0, sizeof v);
+        compute_vertex_light(ctx, mesh, model, normal_mapped, i, &v);
+        r3_vertex_light *out = &lighting[i];
+        out->r = v.r;
+        out->g = v.g;
+        out->b = v.b;
+        out->diffuse_r = v.diffuse_r;
+        out->diffuse_g = v.diffuse_g;
+        out->diffuse_b = v.diffuse_b;
+        out->slope_u = v.slope_u;
+        out->slope_v = v.slope_v;
+    }
 }
 
 /* Positions, outcodes, texture coordinates and, in front of the near plane, the projected position of every
